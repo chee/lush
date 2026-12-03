@@ -79,6 +79,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Sibling checkout for server-rs's swampland path dependency — see the
+      # note on the rust job.
+      - name: Fetch swampland (sibling path dependency)
+        env:
+          TOKEN: ${{ secrets.SWAMPLAND_TOKEN || github.token }}
+        run: |
+          rm -rf ../swampland
+          git clone --depth 1 "https://x-access-token:${TOKEN}@github.com/chee/swampland" ../swampland
+
       - name: Select latest Xcode
         run: sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)/Contents/Developer"
 
