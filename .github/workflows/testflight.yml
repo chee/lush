@@ -2,8 +2,19 @@ name: TestFlight
 
 on:
   workflow_dispatch:
+  # Every push to main is a release: CI already builds every slice there,
+  # App Store Connect assigns the build numbers, and the manual dispatch
+  # this replaces could race a merge and archive the commit from before it.
   push:
+    branches: ["main"]
     tags: ["v*"]
+
+# One release at a time, never cancelled: two exports racing each other ask
+# App Store Connect for the same next build number, and a cancelled upload
+# is worse than a queued one.
+concurrency:
+  group: testflight
+  cancel-in-progress: false
 
 jobs:
   # Archiving under automatic signing on a clean runner mints a throwaway
