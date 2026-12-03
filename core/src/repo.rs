@@ -337,22 +337,31 @@ async fn accept_iroh_peer(endpoint: Arc<iroh::Endpoint>, repo: Arc<Repo>) {
         .await
         {
             Ok(result) => {
-                tokio::spawn(result.listener_task);
-                tokio::spawn(result.sender_task);
+                let listener_task = result.listener_task;
+                let sender = tokio::spawn(result.sender_task);
                 let mut node_id = None;
                 let mapped = result.authenticated.map(|c| {
                     node_id = Some(c.quic_connection().remote_id().to_string());
                     MessageTransport::new(WsTransport::Iroh(c))
                 });
                 let peer = mapped.peer_id();
+                let registered = mapped.clone();
                 if let Err(e) = repo.core.add_connection(mapped).await {
                     tracing::warn!(error = %e, "iroh: add_connection failed");
+                    sender.abort();
                     continue;
                 }
                 repo.ephemeral.subscribe_peer(peer).await;
                 if let Some(node_id) = node_id {
                     repo.note_iroh_peer_seen(node_id, peer);
                 }
+                tokio::spawn(repo.clone().resync_all());
+                let repo = repo.clone();
+                tokio::spawn(async move {
+                    let _ = listener_task.await;
+                    let _ = repo.core.disconnect(&registered).await;
+                    sender.abort();
+                });
             }
             Err(subduction_iroh::error::AcceptError::NoIncoming) => break,
             Err(e) => tracing::warn!(error = %e, "iroh: accept failed"),
@@ -754,6 +763,7 @@ pub struct Repo {
     deferred_applies: Mutex<HashSet<DocId>>,
     deferred_sends: Mutex<HashSet<DocId>>,
     next_save: AtomicU64,
+    resaves: mpsc::Sender<DocId>,
     events: broadcast::Sender<RepoEvent>,
     connected: AtomicBool,
     connect_started: AtomicBool,
@@ -791,6 +801,15 @@ pub struct Peers {
     added: BTreeMap<String, Option<String>>,
     #[serde(default)]
     seen: BTreeMap<String, Option<String>>,
+}
+
+/// A doc materialized in memory right now, with what holds it there. `idle`
+/// is `None` for a doc the maps never recorded a touch for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResidentDoc {
+    pub id: DocId,
+    pub pinned: u32,
+    pub idle: Option<Duration>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1590,6 +1609,7 @@ impl Repo {
             .await
             .map_err(|e| anyhow!("add_connection failed: {e}"))?;
         self.ephemeral.subscribe_peer(peer).await;
+        tokio::spawn(self.clone().resync_all());
         tracing::info!(node_id = %node_id, peer = %peer, "iroh: dialed peer");
         Ok(peer)
     }
@@ -1614,6 +1634,7 @@ impl Repo {
         );
         let (stored_tx, mut stored_rx) = mpsc::channel(OBSERVER_QUEUE);
         let (heads_tx, mut heads_rx) = mpsc::channel(OBSERVER_QUEUE);
+        let (resave_tx, mut resave_rx) = mpsc::channel::<DocId>(OBSERVER_QUEUE);
         let storage = ObservedStorage::new(storage, stored_tx);
 
         let sedimentrees = Arc::new(BoundedShardedMap::new());
@@ -1718,6 +1739,7 @@ impl Repo {
             deferred_sends: Mutex::new(HashSet::new()),
             outbox_locks: std::sync::Mutex::new(HashMap::new()),
             next_save: AtomicU64::new(0),
+            resaves: resave_tx,
             events,
             connected: AtomicBool::new(false),
             connect_started: AtomicBool::new(false),
@@ -1781,6 +1803,14 @@ impl Repo {
             });
         }
 
+        {
+            let repo = repo.clone();
+            tokio::spawn(async move {
+                while let Some(id) = resave_rx.recv().await {
+                    repo.schedule_save_doc(id).await;
+                }
+            });
+        }
         {
             let repo = repo.clone();
             tokio::spawn(async move {
@@ -2060,6 +2090,24 @@ impl Repo {
         true
     }
 
+    /// True when any transport can serve a sync round — the websocket server
+    /// or a connected iroh peer. Doc fetches gate on this rather than on the
+    /// server flag, so a peer can stand in when the server is down.
+    pub async fn has_sync_peer(&self) -> bool {
+        !self.core.connected_peer_ids().await.is_empty()
+    }
+
+    pub async fn wait_for_sync_peer(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while !self.has_sync_peer().await {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        true
+    }
+
     pub(crate) fn start_connect_loop_if_needed(self: &Arc<Self>) {
         if self.connect_started.swap(true, Ordering::Relaxed) {
             return;
@@ -2117,6 +2165,7 @@ impl Repo {
                         dialed = Some(c.clone());
                         MessageTransport::new(WsTransport::Dialed(Box::new(c)))
                     });
+                    let registered = transport.clone();
                     if let Err(e) = self.core.add_connection(transport).await {
                         tracing::error!(error = %e, "failed to register connection");
                         listener.abort();
@@ -2131,6 +2180,7 @@ impl Repo {
                         let repo = self.clone();
                         tokio::spawn(async move { repo.resync_all().await });
                         let _ = listener.await;
+                        let _ = self.core.disconnect(&registered).await;
                     }
                     sender.abort();
                     keepalive.abort();
@@ -2327,7 +2377,7 @@ impl Repo {
         force: bool,
         announced: Option<BTreeSet<CommitId>>,
     ) -> bool {
-        if !self.is_connected() {
+        if !self.has_sync_peer().await {
             return false;
         }
         // A sync round enumerates the doc's commit and fragment directories
@@ -2379,7 +2429,8 @@ impl Repo {
                             "{}: no sync peers",
                             short(id)
                         )));
-                        true
+                        repo.syncs.lock().await.remove(&id);
+                        return;
                     }
                     Ok(SyncOutcome::Succeeded { .. }) => {
                         if let Some(heads) = pre_round_heads {
@@ -2397,7 +2448,7 @@ impl Repo {
                 };
                 if failed {
                     failures += 1;
-                    if failures < HEAL_MAX_ATTEMPTS && repo.is_connected() {
+                    if failures < HEAL_MAX_ATTEMPTS && repo.has_sync_peer().await {
                         tokio::time::sleep(HEAL_DELAY).await;
                         continue;
                     }
@@ -2615,6 +2666,19 @@ impl Repo {
         if received_fragments && advanced {
             self.reclaim_doc(id).await;
         }
+        // The same bundling that runs after a local edit runs after a receive:
+        // loose commits arriving one at a time over live sync complete spans
+        // whose fragments both peers derive identically, and without this tick
+        // a receive-only doc never stores them and the backlog just grows.
+        // The debounced save ingests only what isn't stored yet, so the work
+        // per tick stays bounded by what just arrived.
+        if advanced && self.send_changes.load(Ordering::Relaxed) {
+            // Awaited, not try_send: dropping the tick after the final batch
+            // of a burst would leave the doc unbundled until something else
+            // touches it. The consumer only schedules (never runs) saves, so
+            // this can't feed back into the apply loop.
+            let _ = self.resaves.send(id).await;
+        }
         Ok(advanced)
     }
 
@@ -2749,13 +2813,15 @@ impl Repo {
         }
         let repo = self.clone();
         tokio::spawn(async move {
-            if !repo.wait_connected(Duration::from_secs(15)).await {
+            if !repo.wait_for_sync_peer(Duration::from_secs(15)).await {
                 return;
             }
             for attempt in 0..HEAL_MAX_ATTEMPTS {
                 if attempt > 0 {
                     tokio::time::sleep(HEAL_DELAY).await;
-                    if !repo.is_connected() && !repo.wait_connected(Duration::from_secs(15)).await {
+                    if !repo.has_sync_peer().await
+                        && !repo.wait_for_sync_peer(Duration::from_secs(15)).await
+                    {
                         return;
                     }
                 }
@@ -2800,7 +2866,7 @@ impl Repo {
         }
         let repo = self.clone();
         tokio::spawn(async move {
-            if !repo.wait_connected(Duration::from_secs(15)).await {
+            if !repo.wait_for_sync_peer(Duration::from_secs(15)).await {
                 return;
             }
             if repo.doc_has_heads(id).await {
@@ -2810,7 +2876,9 @@ impl Repo {
             for attempt in 0..HEAL_MAX_ATTEMPTS {
                 if attempt > 0 {
                     tokio::time::sleep(HEAL_DELAY).await;
-                    if !repo.is_connected() && !repo.wait_connected(Duration::from_secs(15)).await {
+                    if !repo.has_sync_peer().await
+                        && !repo.wait_for_sync_peer(Duration::from_secs(15)).await
+                    {
                         return;
                     }
                 }
@@ -2880,7 +2948,7 @@ impl Repo {
         self.start_connect_loop_if_needed();
         let repo = self.clone();
         tokio::spawn(async move {
-            if repo.wait_connected(Duration::from_secs(15)).await {
+            if repo.wait_for_sync_peer(Duration::from_secs(15)).await {
                 repo.request_sync(id).await;
             }
         });
@@ -2909,7 +2977,7 @@ impl Repo {
                 .subscribe(nonempty::NonEmpty::new(Topic::from(id.sedimentree_id())))
                 .await;
             repo.start_connect_loop_if_needed();
-            if repo.wait_connected(Duration::from_secs(15)).await {
+            if repo.wait_for_sync_peer(Duration::from_secs(15)).await {
                 repo.request_sync(id).await;
             }
         });
@@ -3129,6 +3197,23 @@ impl Repo {
         self.pins.lock().unwrap().contains_key(&id)
     }
 
+    /// Every doc materialized in memory, with its pin count and idle time.
+    /// Reads the residency maps only — no doc lock, no storage, nothing
+    /// materialized — so it is safe to ask while the app is under pressure.
+    pub async fn resident_docs(&self) -> Vec<ResidentDoc> {
+        let ids: Vec<DocId> = self.docs.lock().await.keys().copied().collect();
+        let now = Instant::now();
+        let touched = self.last_touched.lock().unwrap();
+        let pins = self.pins.lock().unwrap();
+        ids.into_iter()
+            .map(|id| ResidentDoc {
+                id,
+                pinned: pins.get(&id).copied().unwrap_or(0),
+                idle: touched.get(&id).map(|t| now.duration_since(*t)),
+            })
+            .collect()
+    }
+
     /// Track a doc and populate it from local storage. The fresh doc's lock is
     /// held across the initial load so concurrent reads wait for the loaded doc
     /// instead of observing an empty one.
@@ -3250,7 +3335,11 @@ impl Repo {
     /// sedimentree plus the outbox file. Anything doubtful skips — the doc
     /// just stays resident until the next sweep.
     pub async fn evict_doc(&self, id: DocId) -> bool {
-        if self.is_pinned(id)
+        self.evict(id, false).await
+    }
+
+    async fn evict(&self, id: DocId, ignore_pins: bool) -> bool {
+        if (!ignore_pins && self.is_pinned(id))
             || self.pending_saves.lock().await.contains_key(&id)
             || self.deferred_applies.lock().await.contains(&id)
             || self.deferred_sends.lock().await.contains(&id)
@@ -3303,7 +3392,7 @@ impl Repo {
             let Ok(guard) = state.try_lock() else {
                 return false;
             };
-            if guard.doc.get_heads() != heads || self.is_pinned(id) {
+            if guard.doc.get_heads() != heads || (!ignore_pins && self.is_pinned(id)) {
                 return false;
             }
             drop(guard);
@@ -3318,6 +3407,39 @@ impl Repo {
             .await;
         tracing::debug!(doc = %id.to_url(), "evicted idle doc");
         true
+    }
+
+    /// The app has gone dormant: evict every resident doc, pinned or not —
+    /// the editors holding the pins are dormant too. Pin counts are left
+    /// alone, so sessions still balance when they close and their docs
+    /// re-materialize on the next read. Pending debounced saves are flushed
+    /// first; the other refusals hold — a mid-sync, moon-deferred, or not
+    /// provably reconstructable doc just stays resident.
+    pub async fn background_trim(&self) -> usize {
+        let ids: Vec<DocId> = self.docs.lock().await.keys().copied().collect();
+        let mut evicted = 0;
+        for id in ids {
+            if self.pending_saves.lock().await.contains_key(&id) {
+                if let Err(e) = self.save_doc(id).await {
+                    tracing::warn!(doc = %id.to_url(), error = %e, "flush before background trim failed");
+                }
+            }
+            if self.evict(id, true).await {
+                evicted += 1;
+            }
+        }
+        if evicted > 0 {
+            tracing::info!(evicted, "background trim");
+        }
+        evicted
+    }
+
+    /// Wait until no storage write is in flight. iOS kills an app that is
+    /// suspended mid-write in a shared container (0xdead10cc), so the app has
+    /// to be able to ask whether the disk is quiet before it reports a
+    /// background task complete.
+    pub async fn quiesce_storage(&self) {
+        self.storage.quiesce_writes().await;
     }
 
     /// Evict unpinned docs oldest first, taking each one `sweep_takes` allows.
@@ -3412,8 +3534,8 @@ impl Repo {
     /// One-shot: sync a doc and wait for the server to hold our heads.
     pub async fn flush(&self, id: DocId) -> Result<()> {
         self.save_doc(id).await?;
-        if !self.wait_connected(Duration::from_secs(15)).await {
-            return Err(anyhow!("not connected to sync server"));
+        if !self.wait_for_sync_peer(Duration::from_secs(15)).await {
+            return Err(anyhow!("no sync peer reachable"));
         }
         match self.sync_once(id, SYNC_TIMEOUT).await? {
             SyncOutcome::Succeeded { .. } => Ok(()),
@@ -3471,7 +3593,7 @@ impl Repo {
         if !self.send_changes.load(Ordering::Relaxed) {
             dirty.retain(|id| !self.outbox_path(*id).exists());
         }
-        if dirty.is_empty() || !self.is_connected() {
+        if dirty.is_empty() || !self.has_sync_peer().await {
             return;
         }
         futures::future::join_all(dirty.into_iter().map(|id| {
@@ -3491,8 +3613,6 @@ pub(crate) mod fuzz;
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering as AtomicOrdering;
-
     use automerge::{transaction::Transactable, ActorId, ROOT};
     use tempfile::TempDir;
     use tokio::time::timeout;
@@ -4066,6 +4186,43 @@ mod tests {
         let error = a.add_iroh_peer(wrong).await.unwrap_err().to_string();
         assert!(error.contains("refused the handshake"), "{error}");
         assert!(a.iroh_peers().is_empty());
+    }
+
+    #[tokio::test]
+    async fn has_sync_peer_is_false_with_no_connections() {
+        let (_dir, repo) = test_repo().await;
+        assert!(!repo.has_sync_peer().await);
+    }
+
+    /// Needs the network: dialing by node id goes through iroh discovery.
+    /// The websocket url is unparseable, so the doc can only arrive via iroh.
+    #[tokio::test]
+    #[ignore]
+    async fn a_doc_fetch_succeeds_over_an_iroh_only_connection() {
+        let (_dir_a, a) = iroh_test_repo().await;
+        let (_dir_b, b) = iroh_test_repo().await;
+        wait_until_dialable(&a).await;
+        wait_until_dialable(&b).await;
+
+        let id = a
+            .create_doc(|doc| {
+                put(doc, "hello", "from the other device");
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        b.add_iroh_peer(a.iroh_friend_code().unwrap())
+            .await
+            .unwrap();
+        assert!(!b.is_connected());
+        assert!(b.has_sync_peer().await);
+
+        b.ensure_doc(id).await.unwrap();
+        assert!(
+            b.wait_for_doc(id, Duration::from_secs(20)).await,
+            "doc should arrive over the iroh connection"
+        );
     }
 
     #[test]
@@ -5075,6 +5232,54 @@ mod tests {
         assert!(repo.tracked.lock().await.contains(&id));
     }
 
+    /// A receive-only doc bundles like an edited one: an incoming batch that
+    /// advances the doc schedules the same debounced save a local edit would.
+    #[tokio::test]
+    async fn an_incoming_batch_schedules_a_save_for_the_receiving_doc() {
+        let (_dir, repo) = test_repo().await;
+        let id = repo
+            .create_doc(|doc| {
+                put(doc, "value", "before");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            while repo.pending_saves.lock().await.contains_key(&id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut remote = repo.read_doc(id, |doc| Ok(doc.fork())).await.unwrap();
+        remote.set_actor(ActorId::from([24; 16].as_slice()));
+        put(&mut remote, "remote", "arrived");
+        let ingested = ingest(
+            &remote,
+            id.sedimentree_id(),
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        repo.core
+            .store_built_batch(
+                id.sedimentree_id(),
+                ingested.commits,
+                ingested.fragments,
+            )
+            .await
+            .unwrap();
+
+        timeout(Duration::from_secs(5), async {
+            while !repo.pending_saves.lock().await.contains_key(&id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the receive should have scheduled a save");
+    }
+
     /// A doc that arrives for nobody stays on disk. Reading the batch back to
     /// find that out would pull every blob, which for an asset doc is the
     /// whole photo.
@@ -5144,6 +5349,162 @@ mod tests {
         })
         .await
         .expect("once the lock is free the sweep should run again");
+    }
+
+    async fn trim_when_settled(repo: &Arc<Repo>) {
+        timeout(Duration::from_secs(10), async {
+            while !repo.docs.lock().await.is_empty() {
+                repo.background_trim().await;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("background trim should clear every doc");
+    }
+
+    #[tokio::test]
+    async fn background_trim_clears_everything_pins_included() {
+        let (_dir, repo) = test_repo().await;
+        let root = repo
+            .create_doc(|doc| {
+                put(doc, "kind", "folder");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let note = repo
+            .create_doc(|doc| {
+                put(doc, "value", "open");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let expected = repo.read_doc(note, |doc| Ok(doc.get_heads())).await.unwrap();
+        repo.pin_doc(root);
+        repo.pin_doc(note);
+
+        trim_when_settled(&repo).await;
+        assert!(repo.is_pinned(root), "trim must not touch pin counts");
+        assert!(repo.is_pinned(note), "trim must not touch pin counts");
+
+        let loaded = repo.read_doc(note, |doc| Ok(doc.get_heads())).await.unwrap();
+        assert_eq!(loaded, expected);
+
+        repo.sweep_idle_docs(Duration::ZERO).await;
+        assert!(
+            repo.docs.lock().await.get(&note).is_some(),
+            "the session's pin must still hold after re-materializing"
+        );
+
+        repo.unpin_doc(note);
+        timeout(Duration::from_secs(10), async {
+            loop {
+                repo.sweep_idle_docs(Duration::ZERO).await;
+                if repo.docs.lock().await.get(&note).is_none() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("balanced unpin should let the sweep take the doc");
+
+        repo.unpin_doc(root);
+        assert!(!repo.is_pinned(root));
+        repo.unpin_doc(root);
+        repo.pin_doc(root);
+        assert!(repo.is_pinned(root), "an extra unpin must not underflow");
+        repo.unpin_doc(root);
+    }
+
+    #[tokio::test]
+    async fn background_trim_flushes_a_pending_save_then_evicts() {
+        let (_dir, repo) = test_repo().await;
+        let id = repo
+            .create_doc(|doc| {
+                put(doc, "first", "saved");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let heads = repo.read_doc(id, |doc| Ok(doc.get_heads())).await.unwrap();
+        repo.change_doc_at_deferred_ingest(id, heads, |doc| {
+            put(doc, "second", "deferred");
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let expected = repo.read_doc(id, |doc| Ok(doc.get_heads())).await.unwrap();
+        repo.pin_doc(id);
+
+        trim_when_settled(&repo).await;
+        assert!(repo.pending_saves.lock().await.is_empty());
+
+        let loaded = repo.read_doc(id, |doc| Ok(doc.get_heads())).await.unwrap();
+        assert_eq!(loaded, expected);
+        repo.unpin_doc(id);
+    }
+
+    #[tokio::test]
+    async fn background_trim_leaves_moon_deferred_docs() {
+        let (_dir, repo) = test_repo().await;
+        let sending = repo
+            .create_doc(|doc| {
+                put(doc, "value", "before");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let applying = repo
+            .create_doc(|doc| {
+                put(doc, "value", "before");
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        repo.set_send_changes(false).await;
+        repo.change_doc(sending, |doc| {
+            put(doc, "value", "after");
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(repo.deferred_sends.lock().await.contains(&sending));
+
+        repo.set_apply_incoming(false).await;
+        let mut remote = repo
+            .read_doc(applying, |doc| Ok(doc.fork()))
+            .await
+            .unwrap();
+        remote.set_actor(ActorId::from([23; 16].as_slice()));
+        put(&mut remote, "remote", "waiting");
+        let ingested = ingest(
+            &remote,
+            applying.sedimentree_id(),
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        repo.core
+            .store_built_batch(
+                applying.sedimentree_id(),
+                ingested.commits,
+                ingested.fragments,
+            )
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(2), async {
+            while !repo.deferred_applies.lock().await.contains(&applying) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        repo.background_trim().await;
+        assert!(repo.docs.lock().await.get(&sending).is_some());
+        assert!(repo.docs.lock().await.get(&applying).is_some());
     }
 
     #[tokio::test]
@@ -5476,9 +5837,9 @@ mod tests {
         .unwrap();
         let expected = repo.read_doc(id, |doc| Ok(doc.get_heads())).await.unwrap();
 
-        repo.connected.store(true, AtomicOrdering::Relaxed);
+        tokio::time::pause();
         assert!(repo.flush(id).await.is_err());
-        repo.connected.store(false, AtomicOrdering::Relaxed);
+        tokio::time::resume();
 
         repo.drop_doc(id).await;
         repo.ensure_doc(id).await.unwrap();

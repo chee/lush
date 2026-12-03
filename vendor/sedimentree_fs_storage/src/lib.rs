@@ -65,10 +65,24 @@ use std::{
 use subduction_core::storage::traits::Storage;
 use subduction_crypto::{signed::Signed, verified_meta::VerifiedMeta};
 use thiserror::Error;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 /// Process-wide counter for distinguishing concurrent writers that target
 /// the same content-addressed path.
 static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// A name component unique to one staging write, process included: the store
+/// is shared with helpers and app extensions, and a bare counter starts at
+/// zero in every one of them, so two processes saving the same commit would
+/// otherwise stage to the same `.tmp` path and clobber each other's bytes
+/// mid-write.
+fn staging_nonce() -> String {
+    format!(
+        "{}-{}",
+        std::process::id(),
+        TMP_NONCE.fetch_add(1, Ordering::Relaxed)
+    )
+}
 
 /// One compound item (meta + blob) to persist, with its target paths already
 /// resolved. Carried into a blocking closure so the whole write sequence runs
@@ -199,19 +213,104 @@ fn stage_compound_write_sync(
 
     create_dir_all_durable(&item.id_dir)?;
 
-    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
-    let blob_temp = item.blob_path.with_extension(format!("{nonce}.blob.tmp"));
-    let meta_temp = item.meta_path.with_extension(format!("{nonce}.meta.tmp"));
-
-    std::fs::write(&blob_temp, &item.blob_data)?;
-    std::fs::write(&meta_temp, &item.signed_data)?;
-
-    Ok(Some(StagedWrite {
+    let nonce = staging_nonce();
+    // The guard exists before the first byte is written, so a failed or
+    // partial `write` (ENOSPC, IO error) still drops through the cleanup —
+    // returning early here would otherwise strand whatever made it to disk.
+    let staged = StagedWrite {
         item,
-        blob_temp,
-        meta_temp,
+        blob_temp: item.blob_path.with_extension(format!("{nonce}.blob.tmp")),
+        meta_temp: item.meta_path.with_extension(format!("{nonce}.meta.tmp")),
         renamed: false,
-    }))
+    };
+
+    std::fs::write(&staged.blob_temp, &item.blob_data)?;
+    std::fs::write(&staged.meta_temp, &item.signed_data)?;
+
+    Ok(Some(staged))
+}
+
+/// Staged `.tmp` files this old are crash leftovers, never writes in flight —
+/// staging lives for milliseconds.
+const STALE_TMP_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Remove staging `.tmp` files under `trees_root` older than [`STALE_TMP_AGE`],
+/// returning how many were deleted. Committed `.blob`/`.meta` pairs are never
+/// touched. Runs on a background thread at open; exposed so tests can run it
+/// to completion.
+pub fn sweep_stale_temp_files(trees_root: &Path) -> u64 {
+    let Some(cutoff) = std::time::SystemTime::now().checked_sub(STALE_TMP_AGE) else {
+        return 0;
+    };
+    remove_temp_files(trees_root, Some(cutoff))
+}
+
+/// Remove staging `.tmp` files under `root`, returning how many were deleted.
+/// With a `cutoff`, only files last modified before it go — the age-based
+/// sweep. Without one, every staging file goes, which is only safe where the
+/// directory is being torn down anyway. Committed `.blob`/`.meta` pairs are
+/// never touched either way.
+fn remove_temp_files(root: &Path, cutoff: Option<std::time::SystemTime>) -> u64 {
+    let mut removed = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let stale = path.extension().is_some_and(|ext| ext == "tmp")
+                && cutoff.is_none_or(|cutoff| {
+                    entry
+                        .metadata()
+                        .and_then(|meta| meta.modified())
+                        .is_ok_and(|modified| modified < cutoff)
+                });
+            if stale && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// How many times a directory removal may lose the race with a writer
+/// staging into it before the error is reported.
+const REMOVE_DIR_ATTEMPTS: u32 = 3;
+
+/// Remove one storage directory and everything under it.
+///
+/// `remove_dir_all` lists the directory, unlinks what it saw, then `rmdir`s
+/// it — so a writer staging `.tmp` files into the same directory in between
+/// leaves the final `rmdir` with `ENOTEMPTY`, and the item stays on disk
+/// forever because reclaim never revisits it. Clear the staging files by
+/// hand and try again; only `*.tmp` is removed that way, and a committed
+/// `.blob`/`.meta` pair is left to `remove_dir_all` itself.
+async fn remove_dir_tree(dir: &Path) -> Result<(), FsStorageError> {
+    let mut attempt = 1;
+    loop {
+        match tokio::fs::remove_dir_all(dir).await {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                    && attempt < REMOVE_DIR_ATTEMPTS =>
+            {
+                tracing::debug!(dir = %dir.display(), attempt, "clearing staging litter to remove item dir");
+                let owned = dir.to_path_buf();
+                tokio::task::spawn_blocking(move || remove_temp_files(&owned, None)).await?;
+                attempt += 1;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 /// Fsync `path`'s contents. Opening a fresh read handle is sufficient:
@@ -674,7 +773,18 @@ pub struct FsStorage {
     /// thousands of trees, so `new` must not pay it — nothing that opens the
     /// storage needs every id, and the callers that do can wait.
     ids_cache: Arc<Mutex<Option<Set<SedimentreeId>>>>,
+    /// Caps how many durable writes are on the blocking pool at once. A save
+    /// storm otherwise spawns one thread per item — hundreds of them sitting in
+    /// `write`/`fsync`/`rename` at the same time, which the disk does not serve
+    /// any faster and which iOS kills the app for if suspension lands
+    /// mid-flight (0xdead10cc). It is also what makes [`Self::quiesce_writes`]
+    /// possible: with no bound there is nothing to wait on.
+    write_gate: Arc<Semaphore>,
 }
+
+/// Concurrent durable writes allowed on the blocking pool. Storage is one
+/// device; past a handful of writers the queue is the disk's, not ours.
+const WRITE_CONCURRENCY: u32 = 8;
 
 impl FsStorage {
     /// Create a new filesystem storage backend at the given root directory.
@@ -686,10 +796,50 @@ impl FsStorage {
         create_dir_all_durable(&root)?;
         create_dir_all_durable(&root.join("trees"))?;
 
+        // Crash leftovers: staging temps whose process died before the
+        // rename. They are invisible to loads but accumulate forever, so a
+        // reopen sweeps the old ones off the main path.
+        let trees = root.join("trees");
+        std::thread::spawn(move || {
+            let removed = sweep_stale_temp_files(&trees);
+            if removed > 0 {
+                tracing::info!(removed, "swept stale staging temp files");
+            }
+        });
+
         Ok(Self {
             root,
             ids_cache: Arc::new(Mutex::new(None)),
+            write_gate: Arc::new(Semaphore::new(WRITE_CONCURRENCY as usize)),
         })
+    }
+
+    /// Hold one of the write slots. Drop the permit as soon as the blocking hop
+    /// returns; never hold one across a call that takes another, or writers
+    /// waiting on their second slot deadlock against each other.
+    async fn write_permit(&self) -> SemaphorePermit<'_> {
+        self.write_gate
+            .acquire()
+            .await
+            .expect("write gate is never closed")
+    }
+
+    /// Wait until no durable write is in flight.
+    ///
+    /// Holding every slot means every writer has finished and none can start;
+    /// releasing them lets the queue drain again. Call this before letting iOS
+    /// suspend the app, so nothing is mid-write in the shared container when it
+    /// does. Cancelling the wait — a caller that gave up on its deadline —
+    /// returns the slots it had taken.
+    ///
+    /// Deletes go through `tokio::fs` and are not gated: they hold no slot and
+    /// are not waited for here.
+    pub async fn quiesce_writes(&self) {
+        let _all = self
+            .write_gate
+            .acquire_many(WRITE_CONCURRENCY)
+            .await
+            .expect("write gate is never closed");
     }
 
     /// Returns the root directory of the storage.
@@ -975,6 +1125,7 @@ impl Storage<Sendable> for FsStorage {
             if self.with_ids(|ids| ids.insert(sedimentree_id)).await? {
                 let commits_dir = self.commits_dir(sedimentree_id);
                 let fragments_dir = self.fragments_dir(sedimentree_id);
+                let _permit = self.write_permit().await;
                 tokio::task::spawn_blocking(move || -> Result<(), FsStorageError> {
                     create_dir_all_durable(&commits_dir)?;
                     create_dir_all_durable(&fragments_dir)?;
@@ -997,11 +1148,7 @@ impl Storage<Sendable> for FsStorage {
             self.with_ids(|ids| ids.remove(&sedimentree_id)).await?;
 
             let tree_dir = self.tree_path(sedimentree_id);
-            if let Err(e) = tokio::fs::remove_dir_all(&tree_dir).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e.into());
-            }
+            remove_dir_tree(&tree_dir).await?;
 
             Ok(())
         })
@@ -1044,7 +1191,10 @@ impl Storage<Sendable> for FsStorage {
             // `tokio::fs` call chain would), tightening the latency tail under
             // concurrent load.
             let item = self.build_commit_write(sedimentree_id, &verified)?;
-            tokio::task::spawn_blocking(move || write_compound_sync(&item)).await??;
+            {
+                let _permit = self.write_permit().await;
+                tokio::task::spawn_blocking(move || write_compound_sync(&item)).await??;
+            }
 
             // Contract: persisting an item registers its sedimentree id
             // (cache-gated no-op after the first save for this tree).
@@ -1118,14 +1268,7 @@ impl Storage<Sendable> for FsStorage {
                 "FsStorage::delete_loose_commit"
             );
 
-            let id_dir = self.commit_id_dir(sedimentree_id, commit_id);
-            if let Err(e) = tokio::fs::remove_dir_all(&id_dir).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e.into());
-            }
-
-            Ok(())
+            remove_dir_tree(&self.commit_id_dir(sedimentree_id, commit_id)).await
         })
     }
 
@@ -1193,11 +1336,7 @@ impl Storage<Sendable> for FsStorage {
             tracing::trace!(?sedimentree_id, "FsStorage::delete_loose_commits");
 
             let commits_dir = self.commits_dir(sedimentree_id);
-            if let Err(e) = tokio::fs::remove_dir_all(&commits_dir).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e.into());
-            }
+            remove_dir_tree(&commits_dir).await?;
 
             // Recreate the empty directory
             tokio::fs::create_dir_all(&commits_dir).await?;
@@ -1219,7 +1358,10 @@ impl Storage<Sendable> for FsStorage {
             // Single blocking-pool hop for the whole CAS + write + rename
             // sequence; see `save_loose_commit` for the rationale.
             let item = self.build_fragment_write(sedimentree_id, &verified)?;
-            tokio::task::spawn_blocking(move || write_compound_sync(&item)).await??;
+            {
+                let _permit = self.write_permit().await;
+                tokio::task::spawn_blocking(move || write_compound_sync(&item)).await??;
+            }
 
             // Contract: persisting an item registers its sedimentree id —
             // after the durable write, so a failed write doesn't leave a
@@ -1356,14 +1498,7 @@ impl Storage<Sendable> for FsStorage {
                 "FsStorage::delete_fragment"
             );
 
-            let id_dir = self.fragment_id_dir(sedimentree_id, fragment_head);
-            if let Err(e) = tokio::fs::remove_dir_all(&id_dir).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e.into());
-            }
-
-            Ok(())
+            remove_dir_tree(&self.fragment_id_dir(sedimentree_id, fragment_head)).await
         })
     }
 
@@ -1375,11 +1510,7 @@ impl Storage<Sendable> for FsStorage {
             tracing::trace!(?sedimentree_id, "FsStorage::delete_fragments");
 
             let fragments_dir = self.fragments_dir(sedimentree_id);
-            if let Err(e) = tokio::fs::remove_dir_all(&fragments_dir).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e.into());
-            }
+            remove_dir_tree(&fragments_dir).await?;
 
             // Recreate the empty directory
             tokio::fs::create_dir_all(&fragments_dir).await?;
@@ -1417,51 +1548,54 @@ impl Storage<Sendable> for FsStorage {
                 items.push(self.build_fragment_write(sedimentree_id, verified)?);
             }
 
-            tokio::task::spawn_blocking(move || -> Result<(), FsStorageError> {
-                // Phased batch write so the fsync cost amortizes (via the
-                // journal's group commit) instead of being paid per item:
-                //
-                //   1. stage every item (CAS check + write temps, no fsync)
-                //   2. fsync all temps in parallel — group commit coalesces
-                //      concurrent fsyncs into shared journal transactions
-                //   3. rename all temps into place (blob before meta per item)
-                //   4. fsync each touched directory exactly once, in parallel
-                // An early error return drops the staged writes, whose
-                // `Drop` impl removes the not-yet-renamed temp files.
-                let mut staged: Vec<_> = items
-                    .iter()
-                    .map(stage_compound_write_sync)
-                    .filter_map(Result::transpose)
-                    .collect::<Result<_, _>>()?;
+            {
+                let _permit = self.write_permit().await;
+                tokio::task::spawn_blocking(move || -> Result<(), FsStorageError> {
+                    // Phased batch write so the fsync cost amortizes (via the
+                    // journal's group commit) instead of being paid per item:
+                    //
+                    //   1. stage every item (CAS check + write temps, no fsync)
+                    //   2. fsync all temps in parallel — group commit coalesces
+                    //      concurrent fsyncs into shared journal transactions
+                    //   3. rename all temps into place (blob before meta per item)
+                    //   4. fsync each touched directory exactly once, in parallel
+                    // An early error return drops the staged writes, whose
+                    // `Drop` impl removes the not-yet-renamed temp files.
+                    let mut staged: Vec<_> = items
+                        .iter()
+                        .map(stage_compound_write_sync)
+                        .filter_map(Result::transpose)
+                        .collect::<Result<_, _>>()?;
 
-                let temp_paths: Vec<&Path> = staged
-                    .iter()
-                    .flat_map(|s| [s.blob_temp.as_path(), s.meta_temp.as_path()])
-                    .collect();
-                fsync_paths_parallel_sync(&temp_paths)?;
+                    let temp_paths: Vec<&Path> = staged
+                        .iter()
+                        .flat_map(|s| [s.blob_temp.as_path(), s.meta_temp.as_path()])
+                        .collect();
+                    fsync_paths_parallel_sync(&temp_paths)?;
 
-                let mut dirs = std::collections::BTreeSet::new();
-                for s in &mut staged {
-                    s.rename_into_place()?;
-                    dirs.insert(s.item.id_dir.as_path());
-                    if let Some(parent) = s.item.id_dir.parent() {
-                        dirs.insert(parent);
+                    let mut dirs = std::collections::BTreeSet::new();
+                    for s in &mut staged {
+                        s.rename_into_place()?;
+                        dirs.insert(s.item.id_dir.as_path());
+                        if let Some(parent) = s.item.id_dir.parent() {
+                            dirs.insert(parent);
+                        }
                     }
-                }
 
-                // Parallel on Unix; directory fsync is a no-op concept on
-                // Windows (see `fsync_dir_sync`).
-                #[cfg(unix)]
-                {
-                    let dir_paths: Vec<&Path> = dirs.into_iter().collect();
-                    fsync_paths_parallel_sync(&dir_paths)?;
-                }
-                #[cfg(not(unix))]
-                drop(dirs);
+                    // Parallel on Unix; directory fsync is a no-op concept on
+                    // Windows (see `fsync_dir_sync`).
+                    #[cfg(unix)]
+                    {
+                        let dir_paths: Vec<&Path> = dirs.into_iter().collect();
+                        fsync_paths_parallel_sync(&dir_paths)?;
+                    }
+                    #[cfg(not(unix))]
+                    drop(dirs);
 
-                Ok(())
-            })
-            .await??;
+                    Ok(())
+                })
+                .await??;
+            }
 
             // Contract: persisting items registers their sedimentree id —
             // after the durable batch write, so a failed batch doesn't
@@ -1680,5 +1814,77 @@ impl Storage<Local> for FsStorage {
             commits,
             fragments,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn staging_nonces_are_process_tagged_and_never_repeat() {
+        let first = staging_nonce();
+        let second = staging_nonce();
+        let prefix = format!("{}-", std::process::id());
+        assert!(first.starts_with(&prefix), "{first} lacks the pid tag");
+        assert!(second.starts_with(&prefix), "{second} lacks the pid tag");
+        assert_ne!(first, second);
+    }
+
+    /// Writers in different processes stage the same item to different
+    /// names, even though every process's counter starts at zero — and both
+    /// names still read as staging files.
+    #[test]
+    fn staging_names_from_two_pids_coexist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stem = dir.path().join("deadbeef");
+        let one = stem.with_extension("111-0.blob.tmp");
+        let two = stem.with_extension("222-0.blob.tmp");
+        assert_ne!(one, two);
+        std::fs::write(&one, b"a").expect("write");
+        std::fs::write(&two, b"b").expect("write");
+        assert!(one.exists() && two.exists());
+
+        assert_eq!(remove_temp_files(dir.path(), None), 2);
+        assert!(!one.exists() && !two.exists());
+    }
+
+    fn storage() -> (tempfile::TempDir, FsStorage) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = FsStorage::new(dir.path().to_path_buf()).expect("storage");
+        (dir, storage)
+    }
+
+    #[tokio::test]
+    async fn only_write_concurrency_writes_run_at_once() {
+        let (_dir, storage) = storage();
+        let mut held = Vec::new();
+        for _ in 0..WRITE_CONCURRENCY {
+            held.push(storage.write_gate.try_acquire().expect("slot free"));
+        }
+        assert!(storage.write_gate.try_acquire().is_err());
+
+        held.pop();
+        assert!(storage.write_gate.try_acquire().is_ok());
+    }
+
+    /// Suspension waits: as long as a writer holds a slot, `quiesce_writes`
+    /// has not returned.
+    #[tokio::test]
+    async fn quiesce_writes_waits_for_the_writer_to_finish() {
+        let (_dir, storage) = storage();
+        let permit = storage.write_permit().await;
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), storage.quiesce_writes())
+                .await
+                .is_err()
+        );
+
+        drop(permit);
+        tokio::time::timeout(Duration::from_secs(5), storage.quiesce_writes())
+            .await
+            .expect("quiesced once the slot was free");
     }
 }

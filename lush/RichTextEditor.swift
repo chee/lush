@@ -122,6 +122,8 @@ final class EditorController {
     var recorderVisible = false
     var liveTranscriptionActive = false
     var sheet: EditorSheet?
+    /// A plain file attachment handed to the system viewer.
+    var previewFile: URL?
     var findVisible = false
     var findQuery = ""
     var replaceVisible = false
@@ -327,6 +329,22 @@ final class EditorController {
             fileExtension: "m4a",
             mime: "audio/mp4"
         )
+    }
+
+    /// The asset on disk, written out on demand, so the system media viewer
+    /// has a file to open.
+    func assetFile(_ url: String, name: String = "attachment") async -> URL? {
+        guard let core else { return nil }
+        if let file = core.cache.fileURLs[url] { return file }
+        guard let data = await core.model.assetBytes(url) else { return nil }
+        let info = await core.model.assetInfo(url)
+        let file = AssetCache.mediaFile(
+            for: url,
+            name: EditorCore.previewFilename(info: info, fallback: name, data: data),
+            data: data
+        )
+        core.cache.fileURLs[url] = file
+        return file
     }
 
     func assetVision(_ url: String) async -> AssetVision? {
@@ -700,9 +718,11 @@ final class EditorCore: LiveWriter {
     // MARK: loading
 
     func switchTo(_ url: String) {
+        NotesModel.selectBegin(url, "editor switchTo begin")
         cancelLiveTranscription()
         rememberCaretNow()
         pushNow()
+        NotesModel.selectLog("previous note flushed")
         remoteReloadTask?.cancel()
         textSpliceFlushTask?.cancel()
         caretBroadcastTask?.cancel()
@@ -730,8 +750,12 @@ final class EditorCore: LiveWriter {
         folding.refresh(storage: layoutStorage)
         inline.resetHosts()
         attachViewToSharedStorage()
+        // One scroll view serves every note, so without this the note opens at
+        // wherever the last one was left.
+        noteView?.pScrollToY(0)
         autoLoglineCheckedNoteUrl = nil
         load()
+        NotesModel.selectLog("editor switchTo end")
     }
 
     /// The storage TextKit actually lays out for this view.
@@ -761,6 +785,8 @@ final class EditorCore: LiveWriter {
 
     func attachViewToSharedStorage() {
         guard let contentStorage = noteView?.pContentStorage else { return }
+        NotesModel.selectLog("attach begin")
+        defer { NotesModel.selectLog("attach end") }
         EditorCore.presenceOwners[noteUrl] = ObjectIdentifier(self)
         #if !os(macOS)
         observeStorageEdits()
@@ -1196,9 +1222,12 @@ final class EditorCore: LiveWriter {
             if session.loaded {
                 // The session survives across visits but this editor's asset
                 // cache does not; reconcile text first, then reclassify embeds.
+                NotesModel.selectLog("load session-cached")
                 let spans = SpanNode.decodeList(session.lastKnownJSON)
                 guard self.noteUrl == url, self.session === session else { return }
                 self.syncFromSession()
+                NotesModel.selectLog("syncFromSession done")
+                NotesModel.selectFirstFrame()
                 #if !os(macOS)
                 // No storage was swapped in (see layoutStorage), so the
                 // incoming note's text has to be filled in before the awaits
@@ -1231,12 +1260,15 @@ final class EditorCore: LiveWriter {
             let task: Task<NoteSpansSnapshot?, Never>
             if let loadTask = session.loadTask {
                 task = loadTask
+                NotesModel.selectLog("spansSnapshot joined in-flight")
             } else {
                 task = Task { [model] in await model.spansSnapshot(for: url) }
                 session.loadTask = task
+                NotesModel.selectLog("spansSnapshot requested")
             }
             let snapshot = await task.value
             session.loadTask = nil
+            NotesModel.selectLog("spansSnapshot ready")
             guard self.noteUrl == url, self.session === session else { return }
             guard let snapshot else {
                 #if !os(macOS)
@@ -1252,6 +1284,7 @@ final class EditorCore: LiveWriter {
             let shouldFocus = self.model.pendingFocusUrl == url
             if shouldFocus { self.model.pendingFocusUrl = nil }
             self.apply(spans: spans, focus: shouldFocus)
+            NotesModel.selectFirstFrame()
             self.restoreRememberedCaret()
             self.syncLoglines(in: spans)
             guard await self.fetchMissingAssets(in: spans),
@@ -1269,6 +1302,9 @@ final class EditorCore: LiveWriter {
         let location = min(view.pSelectedRange.location, layoutStorage.length)
         view.pSelectedRange = NSRange(location: location, length: 0)
         refreshFormattingState()
+        // Nothing rebuilt the storage on this path, so the inspectors — the
+        // outline especially — would still be showing the note she left.
+        controller.docVersion &+= 1
     }
 
     /// Put the caret back where it was the last time this note was open, and
@@ -1455,28 +1491,56 @@ final class EditorCore: LiveWriter {
         }
     }
 
-    /// The media a copied selection stands for, so a paste outside this app
-    /// gets the picture and not a blank line where an image was.
-    func copiedMedia(in attributed: NSAttributedString) -> (images: [PImage], files: [URL]) {
-        var seen: Set<String> = []
-        var images: [PImage] = []
+    struct CopiedMedia {
+        var pictures: [Picture] = []
         var files: [URL] = []
-        attributed.enumerateAttribute(
-            .amBlock,
-            in: NSRange(location: 0, length: attributed.length)
-        ) { value, _, _ in
-            guard let box = value as? BlockBox,
-                  box.value.isEmbedBlock,
-                  let url = box.value.embedUrl,
+        /// Where each asset sits on disk, keyed by asset url. The HTML
+        /// flavour points at these rather than carrying the bytes itself.
+        var paths: [String: String] = [:]
+        /// The same assets packed as attachment files, for the RTFD flavour,
+        /// which carries them inside itself.
+        var attachments: [String: NoteExporter.Attachment] = [:]
+    }
+
+    /// The media a copied selection stands for, so a paste outside this app
+    /// gets the picture and not a blank line where an image was. Every asset
+    /// comes out as the bytes the note already holds and as a file beside
+    /// them: nothing here decodes a picture, and nothing re-encodes one.
+    ///
+    /// Read from the spans, not from the attributed string the selection is:
+    /// a table or a set of columns is one attachment character out there,
+    /// with its cells' own pictures folded away inside its box. The spans
+    /// have them laid out flat.
+    func copiedMedia(in spans: [SpanNode]) -> CopiedMedia {
+        var seen: Set<String> = []
+        var media = CopiedMedia()
+        for case .block(let block) in spans {
+            guard block.isEmbedBlock,
+                  let url = block.embedUrl,
                   seen.insert(url).inserted
-            else { return }
-            if let image = cache.fullImage(for: url) {
-                images.append(image)
+            else { continue }
+            if let picture = picture(for: url) {
+                media.pictures.append(picture)
+                if let file = picture.file() {
+                    media.paths[url] = file.absoluteString
+                }
+                let wrapper = FileWrapper(regularFileWithContents: picture.data)
+                wrapper.preferredFilename = picture.name
+                media.attachments[url] = NoteExporter.Attachment(
+                    file: wrapper,
+                    size: cache.imageSizes[url]
+                )
             } else if let file = cache.fileURLs[url] {
-                files.append(file)
+                media.files.append(file)
+                media.paths[url] = file.absoluteString
+                if let wrapper = try? FileWrapper(url: file) {
+                    let name = cache.names[url] ?? file.lastPathComponent
+                    wrapper.preferredFilename = name.replacingOccurrences(of: "/", with: "-")
+                    media.attachments[url] = NoteExporter.Attachment(file: wrapper, size: nil)
+                }
             }
         }
-        return (images, files)
+        return media
     }
 
     func isPatchworkDoc(_ url: String) -> Bool {
@@ -1523,6 +1587,34 @@ final class EditorCore: LiveWriter {
         }
     }
 
+    /// Quick Look picks its viewer from the extension, and an image's name is
+    /// never cached — only its decoded bitmap is — so a bare "Image" gets
+    /// handed to whatever generator claims untyped data. Work an extension out
+    /// from the asset's own metadata, then from the bytes.
+    nonisolated static func previewFilename(info: AssetInfo?, fallback: String, data: Data) -> String {
+        let base = info?.name.isEmpty == false ? info!.name : fallback
+        guard (base as NSString).pathExtension.isEmpty else { return base }
+        let fromMime = info.flatMap { UTType(mimeType: $0.mimeType)?.preferredFilenameExtension }
+        let candidates = [info?.extension, fromMime, sniffedExtension(data)]
+        guard let ext = candidates.compactMap({ $0 }).first(where: { !$0.isEmpty }) else { return base }
+        return "\(base).\(ext)"
+    }
+
+    nonisolated private static func sniffedExtension(_ data: Data) -> String? {
+        let bytes = [UInt8](data.prefix(12))
+        guard bytes.count == 12 else { return nil }
+        if bytes.starts(with: [0x89, 0x50, 0x4E, 0x47]) { return "png" }
+        if bytes.starts(with: [0xFF, 0xD8, 0xFF]) { return "jpg" }
+        if bytes.starts(with: [0x47, 0x49, 0x46]) { return "gif" }
+        if bytes.starts(with: [0x25, 0x50, 0x44, 0x46]) { return "pdf" }
+        if bytes.starts(with: [0x52, 0x49, 0x46, 0x46]) { return "webp" }
+        if Array(bytes[4..<8]) == [0x66, 0x74, 0x79, 0x70] {
+            let brand = String(bytes: bytes[8..<12], encoding: .ascii) ?? ""
+            return brand.hasPrefix("hei") || brand.hasPrefix("mif") ? "heic" : "mp4"
+        }
+        return nil
+    }
+
     /// TextKit builds an attachment's view provider while drawing, but only
     /// mounts it on the next viewport pass. Without one, an embed whose asset
     /// is still loading keeps its provider unmounted and shows TextKit's
@@ -1547,6 +1639,8 @@ final class EditorCore: LiveWriter {
 
     private func apply(spans: [SpanNode], focus: Bool = false) {
         guard let view = noteView, view.pStorage != nil else { return }
+        NotesModel.selectLog("apply begin spans=\(spans.count)")
+        defer { NotesModel.selectLog("apply end") }
         // write out queued typing before it's discarded — the flush's write
         // merges with whatever this apply brings in
         if queuedTextSplice != nil {
@@ -2967,8 +3061,8 @@ final class EditorCore: LiveWriter {
     func updateFindMatches(resetIndex: Bool = true) {
         guard let view, let storage = view.pStorage else { return }
         let query = controller.findQuery
-        let previousMatches = rendering.findMatches
         let previousCurrent = rendering.currentFindMatch
+        let previousMatches = rendering.findMatches
         rendering.findMatches = controller.findVisible && !query.isEmpty
             ? allRanges(of: query, in: storage.string)
             : []
@@ -3061,6 +3155,7 @@ final class EditorCore: LiveWriter {
         rendering.globalMatches = query.count >= 2
             ? allRanges(of: query, in: storage.string)
             : []
+        guard previous != rendering.globalMatches else { return }
         invalidateRendering(ranges: previous + rendering.globalMatches)
     }
 
@@ -3112,6 +3207,11 @@ final class EditorCore: LiveWriter {
                   let textRange = contentManager.textRange(for: clipped)
             else { continue }
             textLayoutManager.invalidateRenderingAttributes(for: textRange)
+            // The fragments paint the highlights themselves, so stale rendering
+            // attributes are not what keeps an old match painted — an unchanged
+            // fragment is never redrawn. Invalidating its layout is what marks
+            // it dirty.
+            textLayoutManager.invalidateLayout(for: textRange)
         }
         renderInvalidated()
     }
@@ -3484,6 +3584,11 @@ final class EditorCore: LiveWriter {
 
     func setHighlight(_ name: String?) {
         applyMark("highlight", value: name.map { .string($0) })
+    }
+
+    func openNote(_ url: URL) {
+        model.pendingFocusUrl = url.absoluteString
+        AppRouter.shared.pending = .note(url.absoluteString)
     }
 
     func setLink(_ url: String?) {
@@ -4030,6 +4135,14 @@ final class EditorCore: LiveWriter {
         let type: UTType
         let data: Data
 
+        /// Types any app reads without help. A picture stored as one of these
+        /// travels as its own bytes; anything else earns a PNG alongside it.
+        /// Making that PNG costs a decode of the whole picture, so it is only
+        /// worth doing for the formats that would otherwise arrive unreadable.
+        static let readEverywhere: Set<UTType> = [.png, .jpeg, .gif, .tiff, .bmp]
+
+        var needsPNGFallback: Bool { !Picture.readEverywhere.contains(type) }
+
         /// The picture on disk, for the apps that take a file rather than
         /// bytes. Written when it is asked for, not when the picture is looked
         /// up: most lookups are answering a question about the selection and
@@ -4038,16 +4151,30 @@ final class EditorCore: LiveWriter {
         func file() -> URL? {
             AssetCache.mediaFile(for: assetUrl, name: name, data: data)
         }
+
+        func pngFallback() -> Data? {
+            guard needsPNGFallback, let image = PImage(data: data) else { return nil }
+            #if os(macOS)
+            guard let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff)
+            else { return nil }
+            return rep.representation(using: .png, properties: [:])
+            #else
+            return image.pngData()
+            #endif
+        }
     }
 
     func picture(at charIndex: Int) -> Picture? {
         guard let storage = view?.pStorage, charIndex < storage.length,
               let box = storage.attributes(at: charIndex, effectiveRange: nil)[.amBlock] as? BlockBox,
               box.value.isEmbedBlock,
-              let url = box.value.embedUrl,
-              cache.isImage(url),
-              let data = cache.bytes(for: url)
+              let url = box.value.embedUrl
         else { return nil }
+        return picture(for: url)
+    }
+
+    func picture(for url: String) -> Picture? {
+        guard cache.isImage(url), let data = cache.bytes(for: url) else { return nil }
         let type = AssetCache.imageType(of: data) ?? .png
         let stored = (cache.names[url] ?? "").replacingOccurrences(of: "/", with: "-")
         return Picture(
@@ -4087,7 +4214,16 @@ final class EditorCore: LiveWriter {
         }
         let name = cache.names[url] ?? "attachment"
         let kind = AssetCache.kind(forName: name)
-        guard kind == "audio" || kind == "video" else { return false }
+        guard kind == "audio" || kind == "video" else {
+            // No inspector for a plain file — hand it straight to the system
+            // viewer, the same place the other attachments' expand button goes.
+            guard !cache.patchworkDocs.contains(url) else { return false }
+            Task { [weak self] in
+                guard let self else { return }
+                self.controller.previewFile = await self.controller.assetFile(url, name: name)
+            }
+            return true
+        }
         Task { [weak self] in
             guard let self else { return }
             var fileURL = self.cache.fileURLs[url]
@@ -4897,18 +5033,9 @@ class EditorTextView: NSTextView, EditorTextViewLike {
         let slice = storage.attributedSubstring(from: range)
         let spans = RichText.spans(from: slice)
         let json = SpanNode.encodeList(spans)
-        let media: (images: [PImage], files: [URL]) = core?.copiedMedia(in: slice) ?? (images: [], files: [])
-        var inlineImages: [String: Data] = [:]
-        for span in spans {
-            guard case .block(let block) = span,
-                  let url = block.embedUrl,
-                  let image = core?.cache.fullImage(for: url),
-                  let data = Self.pngData(image)
-            else { continue }
-            inlineImages[url] = data
-        }
+        let media = core?.copiedMedia(in: spans) ?? EditorCore.CopiedMedia()
         let attachmentLabel: (BlockValue, Int) -> String = { block, _ in
-            guard let url = block.embedUrl, inlineImages[url] != nil else { return "[attachment]" }
+            guard let url = block.embedUrl, media.paths[url] != nil else { return "[attachment]" }
             return block.altText
         }
         let markdown = RichTextClipboard.markdown(from: spans, attachmentLabel: attachmentLabel)
@@ -4916,22 +5043,38 @@ class EditorTextView: NSTextView, EditorTextViewLike {
         let plain = visibleText.isEmpty ? markdown : visibleText
         let item = NSPasteboardItem()
         item.setString(json, forType: Self.spansPasteboardType)
+        // ahead of the HTML: an app that reads both prefers this one, and
+        // this one has the pictures in it
+        if let rtfd = RichTextClipboard.rtfd(from: spans, attachments: media.attachments) {
+            item.setData(rtfd, forType: .rtfd)
+        }
         item.setString(
-            RichTextClipboard.html(from: spans, inlineImages: inlineImages),
+            RichTextClipboard.html(from: spans, assetPaths: media.paths),
             forType: Self.htmlPasteboardType
         )
         item.setString(markdown, forType: Self.markdownPasteboardType)
         for (type, data) in RichTextClipboard.webCustomItems(spansJSON: json) {
             item.setData(data, forType: .init(type))
         }
+        // a spreadsheet asked for one table and gets cells, not one cell
+        // with the whole table in it
+        if let grid = RichTextClipboard.singleTable(in: spans) {
+            item.setString(
+                RichTextClipboard.tsv(grid),
+                forType: .init(UTType.tabSeparatedText.identifier)
+            )
+        }
         item.setString(plain, forType: .string)
         // an app that takes none of our rich types still gets the picture,
         // and it rides on the same item so a one-image copy pastes as one
-        if let png = media.images.first.flatMap(Self.pngData) {
-            item.setData(png, forType: .png)
+        if let picture = media.pictures.first {
+            item.setData(picture.data, forType: .init(picture.type.identifier))
+            if let png = picture.pngFallback() { item.setData(png, forType: .png) }
         }
         var objects: [NSPasteboardWriting] = [item]
-        for image in media.images.dropFirst() { objects.append(image) }
+        for picture in media.pictures.dropFirst() {
+            objects.append(Self.pasteboardItem(for: picture))
+        }
         for file in media.files { objects.append(file as NSURL) }
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
@@ -4940,13 +5083,6 @@ class EditorTextView: NSTextView, EditorTextViewLike {
             pReplace(range, with: NSAttributedString())
         }
         return true
-    }
-
-    nonisolated static func pngData(_ image: NSImage) -> Data? {
-        guard let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) else {
-            return nil
-        }
-        return rep.representation(using: .png, properties: [:])
     }
 
     override func copy(_ sender: Any?) {
@@ -5310,9 +5446,7 @@ class EditorTextView: NSTextView, EditorTextViewLike {
             item.setString(file.absoluteString, forType: .fileURL)
         }
         item.setData(picture.data, forType: .init(picture.type.identifier))
-        if picture.type != .png,
-           let full = NSImage(data: picture.data),
-           let png = pngData(full) {
+        if let png = picture.pngFallback() {
             item.setData(png, forType: .png)
         }
         return item
@@ -5331,7 +5465,7 @@ class EditorTextView: NSTextView, EditorTextViewLike {
     override var writablePasteboardTypes: [NSPasteboard.PasteboardType] {
         guard let picture = selectedPicture else { return super.writablePasteboardTypes }
         var types: [NSPasteboard.PasteboardType] = [.fileURL, .init(picture.type.identifier)]
-        if picture.type != .png { types.append(.png) }
+        if picture.needsPNGFallback { types.append(.png) }
         return types + super.writablePasteboardTypes
     }
 
@@ -5350,8 +5484,7 @@ class EditorTextView: NSTextView, EditorTextViewLike {
             return pboard.setData(picture.data, forType: type)
         }
         if type == .png {
-            guard let full = NSImage(data: picture.data), let png = Self.pngData(full)
-            else { return false }
+            guard let png = picture.pngFallback() else { return false }
             return pboard.setData(png, forType: type)
         }
         return super.writeSelection(to: pboard, type: type)
@@ -5485,6 +5618,9 @@ struct RichTextEditor: NSViewRepresentable {
         textView.textContentStorage?.delegate = context.coordinator.core.folding
         context.coordinator.markers.foldedHeadingsProvider = { [weak core = context.coordinator.core] in
             core?.folding.foldedHeadings ?? []
+        }
+        context.coordinator.markers.highlightProvider = { [weak core = context.coordinator.core] in
+            core?.rendering.highlights ?? []
         }
         textView.textContainer?.widthTracksTextView = true
         textView.isRichText = true
@@ -5964,18 +6100,9 @@ final class EditorTextView: UITextView, EditorTextViewLike {
         let slice = storage.attributedSubstring(from: range)
         let spans = RichText.spans(from: slice)
         let json = SpanNode.encodeList(spans)
-        let media: (images: [PImage], files: [URL]) = core?.copiedMedia(in: slice) ?? (images: [], files: [])
-        var inlineImages: [String: Data] = [:]
-        for span in spans {
-            guard case .block(let block) = span,
-                  let url = block.embedUrl,
-                  let image = core?.cache.fullImage(for: url),
-                  let data = image.pngData()
-            else { continue }
-            inlineImages[url] = data
-        }
+        let media = core?.copiedMedia(in: spans) ?? EditorCore.CopiedMedia()
         let attachmentLabel: (BlockValue, Int) -> String = { block, _ in
-            guard let url = block.embedUrl, inlineImages[url] != nil else { return "[attachment]" }
+            guard let url = block.embedUrl, media.paths[url] != nil else { return "[attachment]" }
             return block.altText
         }
         let markdown = RichTextClipboard.markdown(from: spans, attachmentLabel: attachmentLabel)
@@ -5984,23 +6111,33 @@ final class EditorTextView: UITextView, EditorTextViewLike {
             Self.spansPasteboardType: json,
             RichTextClipboard.htmlTypeIdentifier: RichTextClipboard.html(
                 from: spans,
-                inlineImages: inlineImages
+                assetPaths: media.paths
             ),
             RichTextClipboard.markdownTypeIdentifier: markdown,
             UTType.utf8PlainText.identifier: visibleText.isEmpty ? markdown : visibleText,
         ]
+        if let rtfd = RichTextClipboard.rtfd(from: spans, attachments: media.attachments) {
+            item[RichTextClipboard.rtfdTypeIdentifier] = rtfd
+        }
+        // a spreadsheet asked for one table and gets cells, not one cell
+        // with the whole table in it
+        if let grid = RichTextClipboard.singleTable(in: spans) {
+            item[UTType.tabSeparatedText.identifier] = RichTextClipboard.tsv(grid)
+        }
         for (type, data) in RichTextClipboard.webCustomItems(spansJSON: json) {
             item[type] = data
         }
         // an app that takes none of our rich types still gets the picture,
         // and it rides on the same item so a one-image copy pastes as one
-        if let png = media.images.first?.pngData() {
-            item[UTType.png.identifier] = png
+        if let picture = media.pictures.first {
+            item[picture.type.identifier] = picture.data
+            if let png = picture.pngFallback() { item[UTType.png.identifier] = png }
         }
         var items: [[String: Any]] = [item]
-        for image in media.images.dropFirst() {
-            guard let png = image.pngData() else { continue }
-            items.append([UTType.png.identifier: png])
+        for picture in media.pictures.dropFirst() {
+            var entry: [String: Any] = [picture.type.identifier: picture.data]
+            if let png = picture.pngFallback() { entry[UTType.png.identifier] = png }
+            items.append(entry)
         }
         for file in media.files {
             guard let data = try? Data(contentsOf: file) else { continue }
@@ -6103,6 +6240,9 @@ struct RichTextEditor: UIViewRepresentable {
         textView.pContentStorage?.delegate = context.coordinator.core.folding
         context.coordinator.markers.foldedHeadingsProvider = { [weak core = context.coordinator.core] in
             core?.folding.foldedHeadings ?? []
+        }
+        context.coordinator.markers.highlightProvider = { [weak core = context.coordinator.core] in
+            core?.rendering.highlights ?? []
         }
         textView.textContainerInset = UIEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
         textView.typingAttributes = RichText.attributes(block: .paragraph, marks: [:])
@@ -6338,14 +6478,56 @@ struct RichTextEditor: UIViewRepresentable {
 
         func textView(
             _ textView: UITextView,
-            shouldInteractWith url: URL,
-            in characterRange: NSRange,
-            interaction: UITextItemInteraction
-        ) -> Bool {
-            guard url.scheme == "automerge" else { return true }
-            core.model.pendingFocusUrl = url.absoluteString
-            AppRouter.shared.pending = .note(url.absoluteString)
-            return false
+            primaryActionFor textItem: UITextItem,
+            defaultAction: UIAction
+        ) -> UIAction? {
+            guard case .link(let url) = textItem.content, url.scheme == "automerge" else {
+                return defaultAction
+            }
+            return UIAction { [core] _ in core.openNote(url) }
+        }
+
+        func textView(
+            _ textView: UITextView,
+            menuConfigurationFor textItem: UITextItem,
+            defaultMenu: UIMenu
+        ) -> UITextItem.MenuConfiguration? {
+            guard case .link(let url) = textItem.content, url.scheme == "automerge" else {
+                return UITextItem.MenuConfiguration(menu: defaultMenu)
+            }
+            let doc = url.absoluteString
+            let open = UIMenu(options: .displayInline, children: [
+                UIAction(title: "Open", image: UIImage(systemName: "doc.text")) { [core] _ in
+                    core.openNote(url)
+                },
+                UIAction(title: "Open in Patchwork", image: UIImage(systemName: "square.grid.2x2")) { [core] _ in
+                    core.model.openInPatchwork(doc)
+                },
+            ])
+            let copy = UIMenu(options: .displayInline, children: [
+                UIAction(title: "Copy Link", image: UIImage(systemName: "link")) { _ in
+                    Clipboard.copy(doc)
+                },
+                UIAction(title: "Copy Lush Link") { _ in
+                    Clipboard.copy(lushLink(for: doc))
+                },
+                UIAction(title: "Copy Patchwork Link") { _ in
+                    Clipboard.copy(NotesModel.patchworkUrl(for: doc))
+                },
+            ])
+            let edit = UIMenu(options: .displayInline, children: [
+                UIAction(title: "Edit Link", image: UIImage(systemName: "pencil")) { [core] _ in
+                    self.select(textItem, in: textView)
+                    core.controller.editLink()
+                },
+            ])
+            return UITextItem.MenuConfiguration(menu: UIMenu(children: [open, copy, edit]))
+        }
+
+        private func select(_ textItem: UITextItem, in textView: UITextView) {
+            if !textView.isFirstResponder { textView.becomeFirstResponder() }
+            textView.selectedRange = textItem.range
+            core.refreshFormattingState()
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -6381,7 +6563,7 @@ struct FormatAccessoryBar: View {
     let controller: EditorController
 
     var body: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 8) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 22) {
                     // the bar rides the keyboard, so the sheet is presented by
@@ -6474,29 +6656,59 @@ struct FormatAccessoryBar: View {
                     }
                     .accessibilityLabel("Highlight")
                     .accessibilityValue(controller.highlightActive?.capitalized ?? "None")
-                    barButton("list.bullet", label: "Bulleted List") { controller.applyStyle("unordered-list-item") }
+                    // Tap makes a bulleted list; hold to reach the other two.
+                    Menu {
+                        Button {
+                            controller.applyStyle("unordered-list-item")
+                        } label: {
+                            Label("Bulleted List", systemImage: "list.bullet")
+                        }
+                        Button {
+                            controller.applyStyle("ordered-list-item")
+                        } label: {
+                            Label("Numbered List", systemImage: "list.number")
+                        }
+                        Button {
+                            controller.applyStyle("todo-list-item")
+                        } label: {
+                            Label("To-do List", systemImage: "checklist")
+                        }
+                    } label: {
+                        Image(systemName: "list.bullet")
+                            .foregroundStyle(listActive ? Color.accentColor : Color.primary)
+                    } primaryAction: {
+                        controller.applyStyle("unordered-list-item")
+                    }
+                    .accessibilityLabel("List")
                     barButton("decrease.indent", label: "Decrease Indent") { controller.outdentBlock() }
                     barButton("increase.indent", label: "Increase Indent") { controller.indentBlock() }
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 18)
                 .frame(maxHeight: .infinity)
             }
-            Divider()
-                .frame(height: 28)
+            .frame(maxHeight: .infinity)
+            .clipShape(Capsule())
+            .glassEffect(.regular, in: Capsule())
+
             Button {
                 controller.dismissKeyboard()
             } label: {
                 Image(systemName: "keyboard.chevron.compact.down")
+                    .frame(width: 44)
+                    .frame(maxHeight: .infinity)
             }
-            .padding(.horizontal, 16)
+            .glassEffect(.regular, in: Capsule())
             .accessibilityLabel("Dismiss Keyboard")
         }
         .font(.system(size: 20))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .clipShape(Capsule())
-        .glassEffect(.regular, in: Capsule())
         .padding(.horizontal, 12)
         .padding(.vertical, 4)
+    }
+
+    private var listActive: Bool {
+        ["unordered-list-item", "ordered-list-item", "todo-list-item"]
+            .contains(controller.currentStyleKey)
     }
 
     private func barButton(_ symbol: String, label: String, action: @escaping () -> Void) -> some View {

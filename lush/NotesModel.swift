@@ -36,7 +36,8 @@ final class NotesModel {
     private static let applyIncomingKey = "focusApplyIncoming"
     private static let sendChangesKey = "focusSendChanges"
     private static let presenceKey = "focusPresence"
-    private static let irohKey = "peerSyncEnabled"
+    static let irohKey = "peerSyncEnabled"
+    private static let serverUrlKey = "syncServerUrl"
 
     private(set) var core: Core?
     var notes: [NoteInfo] = []
@@ -60,6 +61,9 @@ final class NotesModel {
     private(set) var irohEnabled = UserDefaults.standard.bool(forKey: irohKey)
     private(set) var changingIroh = false
     private(set) var irohError: String?
+    /// Overrides the hardcoded sync server. The core reads it once at
+    /// construction, so a change takes effect on the next launch.
+    private(set) var syncServerUrl = UserDefaults.standard.string(forKey: serverUrlKey)
 
     var focusModeEnabled: Bool {
         !applyingIncomingChanges && !sendingChanges && !sharingPresence
@@ -137,6 +141,12 @@ final class NotesModel {
         }
     }
 
+    func setSyncServerUrl(_ url: String?) {
+        let trimmed = url?.trimmingCharacters(in: .whitespacesAndNewlines)
+        syncServerUrl = trimmed?.isEmpty == false ? trimmed : nil
+        UserDefaults.standard.set(syncServerUrl, forKey: Self.serverUrlKey)
+    }
+
     func setSharingPresence(_ enabled: Bool) {
         sharingPresence = enabled
         UserDefaults.standard.set(enabled, forKey: Self.presenceKey)
@@ -181,7 +191,16 @@ final class NotesModel {
     var exportsInFlight = 0
     @ObservationIgnored private var noteRows: [String: NoteRow] = [:]
     var rootFolderUrl: String? { rootFolderUrls.first }
-    var rootFolderUrls: [String] = []
+    // The synced config's folder list can merge the same url in twice —
+    // concurrent inserts from two devices concatenate — and a doubled root
+    // is drawn twice and walked twice.
+    var rootFolderUrls: [String] = [] {
+        didSet {
+            var seen = Set<String>()
+            let deduped = rootFolderUrls.filter { seen.insert($0).inserted }
+            if deduped.count != rootFolderUrls.count { rootFolderUrls = deduped }
+        }
+    }
     var folderTree: [FolderNode] = [] {
         didSet { rebuildNodeIndex() }
     }
@@ -239,6 +258,16 @@ final class NotesModel {
     @ObservationIgnored private var spotlightIndexTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var spotlightIndexTokens: [String: UUID] = [:]
     @ObservationIgnored private var spotlightBackfilled: Set<String> = []
+    /// What each note looked like the last time it reached Spotlight, so a cold
+    /// boot re-indexes the notes that moved rather than the whole corpus.
+    @ObservationIgnored private var spotlightHeads: [String: String] = UserDefaults.standard
+        .dictionary(forKey: NotesModel.spotlightHeadsKey) as? [String: String] ?? [:]
+    @ObservationIgnored private var spotlightHeadsDirty = 0
+    @ObservationIgnored private var backfillQueue: [BackfillJob] = []
+    @ObservationIgnored private var backfillTask: Task<Void, Never>?
+    @ObservationIgnored private var backfillGateOpen = false
+    private static let spotlightHeadsKey = "lushSpotlightIndexedHeads"
+    private static let backfillConcurrency = 4
     @ObservationIgnored private var calendarNotesReindexed = false
     private var previewUpdateTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var previewUpdateTokens: [String: UUID] = [:]
@@ -319,7 +348,17 @@ final class NotesModel {
     private(set) var accountConfigUrl: String?
     private(set) var accountModuleSettingsUrl: String? = PatchworkWeb.accountModuleUrl
     private(set) var packageListUrls: [String] = PatchworkWeb.moduleUrls
-    private(set) var inboxUrl: String?
+    /// Cached across launches: cmd+N and the widget/shortcut paths route
+    /// through the inbox, and its folder settings are looked up by this url,
+    /// so waiting for the config doc would put a doc load in front of every
+    /// new note made before login settles.
+    private(set) var inboxUrl: String? = LushShared.accountUrl == nil
+        ? nil : UserDefaults.standard.string(forKey: NotesModel.inboxUrlKey) {
+        didSet {
+            guard oldValue != inboxUrl else { return }
+            UserDefaults.standard.set(inboxUrl, forKey: Self.inboxUrlKey)
+        }
+    }
     /// Notes about calendar items are filed here rather than in whichever
     /// notebook happened to be open. Made the first time one is written and
     /// kept on the account config, so every device files them together.
@@ -452,7 +491,9 @@ final class NotesModel {
         localQuickNote: String?
     ) async {
         accountConfigUrl = state.configUrl
-        inboxUrl = state.inbox
+        // A config doc still loading reads as having no inbox; only logout
+        // and switching accounts forget the cached one.
+        if let inbox = state.inbox { inboxUrl = inbox }
         accountModuleSettingsUrl = state.moduleSettingsUrl
         PatchworkWeb.accountModuleUrl = state.moduleSettingsUrl
         if let core, let configUrl = state.configUrl {
@@ -470,6 +511,7 @@ final class NotesModel {
                     applyQuickNote(localQuickNote)
                     syncConfigQuickNote()
                 }
+                applyConfigFocusSets(config)
             }
         }
         loadSmartNotebooks()
@@ -502,6 +544,47 @@ final class NotesModel {
         guard let core, let configUrl = accountConfigUrl else { return }
         let urls = rootFolderUrls
         Task.detached { try? core.setConfigFolders(configUrl: configUrl, urls: urls) }
+    }
+
+    /// Focus Sets live in the synced config so they follow the account across
+    /// devices. The copy in UserDefaults stays as the local cache, because the
+    /// system reads a Focus filter's contents without Core running.
+    private func syncConfigFocusSets(_ presets: [FocusPreset]) {
+        guard let core, let configUrl = accountConfigUrl else { return }
+        let sets = presets.map(Self.focusSet)
+        Task.detached { try? core.setConfigFocusSets(configUrl: configUrl, sets: sets) }
+    }
+
+    private func applyConfigFocusSets(_ state: ConfigState) {
+        if state.focusSetsConfigured {
+            focus.adoptPresets(state.focusSets.map(Self.focusPreset))
+        } else if !focus.presets.isEmpty {
+            syncConfigFocusSets(focus.presets)
+        }
+    }
+
+    private static func focusSet(_ preset: FocusPreset) -> FocusSet {
+        FocusSet(
+            id: preset.id,
+            name: preset.name,
+            folders: preset.filter.shownFolderUrls,
+            calendars: preset.filter.shownCalendarIds,
+            inbox: preset.filter.inboxUrl ?? "",
+            quickNote: preset.filter.quickNoteUrl ?? ""
+        )
+    }
+
+    private static func focusPreset(_ set: FocusSet) -> FocusPreset {
+        FocusPreset(
+            id: set.id,
+            name: set.name,
+            filter: FocusFilterState(
+                shownFolderUrls: set.folders,
+                inboxUrl: set.inbox.isEmpty ? nil : set.inbox,
+                quickNoteUrl: set.quickNote.isEmpty ? nil : set.quickNote,
+                shownCalendarIds: set.calendars
+            )
+        )
     }
 
     /// The extra package lists live in the synced config when logged in; the
@@ -602,6 +685,42 @@ final class NotesModel {
         }
     }
 
+    /// Latency waterfall for one note selection. The zero resets when a new
+    /// url enters the path, so the stamps from click to first frame read as
+    /// one block and consecutive clicks stay separable.
+    nonisolated static func selectBegin(_ url: String, _ stage: String) {
+        selectLock.lock()
+        if selectUrl != url {
+            selectUrl = url
+            selectZero = DispatchTime.now()
+            selectFramed = false
+        }
+        selectLock.unlock()
+        selectLog(stage)
+    }
+
+    nonisolated static func selectLog(_ stage: String) {
+        selectLock.lock()
+        let zero = selectZero
+        selectLock.unlock()
+        let ns = DispatchTime.now().uptimeNanoseconds &- zero.uptimeNanoseconds
+        NSLog("lush select +%.1fms %@", Double(ns) / 1_000_000, stage)
+    }
+
+    nonisolated static func selectFirstFrame() {
+        selectLock.lock()
+        let already = selectFramed
+        selectFramed = true
+        selectLock.unlock()
+        guard !already else { return }
+        DispatchQueue.main.async { selectLog("first frame") }
+    }
+
+    nonisolated private static let selectLock = NSLock()
+    nonisolated(unsafe) private static var selectZero = DispatchTime.now()
+    nonisolated(unsafe) private static var selectUrl = ""
+    nonisolated(unsafe) private static var selectFramed = false
+
     nonisolated private static let bootTraceLock = NSLock()
     nonisolated private static let bootTraceQueue = DispatchQueue(
         label: "party.chee.lush.boot-trace",
@@ -623,6 +742,7 @@ final class NotesModel {
         let applyIncoming = applyingIncomingChanges
         let sendChanges = sendingChanges
         let enableIroh = irohEnabled
+        let serverUrl = syncServerUrl
         let bridge = DelegateBridge(model: self)
         delegateBridge = bridge
         let priority: String? = {
@@ -634,7 +754,7 @@ final class NotesModel {
             Self.bootLog("prewarm begin")
             guard let core = try? Core.newWithIroh(
                 dataDir: dataDir.path,
-                serverUrl: nil,
+                serverUrl: serverUrl,
                 enableIroh: enableIroh
             ) else { return nil }
             Self.bootLog("core constructed")
@@ -693,6 +813,9 @@ final class NotesModel {
         Self.bootLog("startOnce begin")
         AppActivity.watch()
         focus.watchSystemFocus()
+        focus.publishPresets = { [weak self] presets in
+            self?.syncConfigFocusSets(presets)
+        }
         Task { await focus.reconcileWithSystemFocus() }
         do {
             var saved = LushShared.rootFolderUrls
@@ -784,16 +907,21 @@ final class NotesModel {
         }
     }
 
-    func selectFolder(_ url: String?) async {
-        guard let url else { return }
+    /// False when the url isn't a folder this device can open, so a caller
+    /// about to navigate there can say so instead.
+    @discardableResult
+    func selectFolder(_ url: String?) async -> Bool {
+        guard let url else { return false }
         selectedNoteUrl = nil
-        guard let core else { return }
+        guard let core else { return false }
         do {
             _ = try await Task.detached { try core.ensureFolder(existingUrl: url) }.value
             folderUrl = url
             refreshNotes()
+            return true
         } catch {
             status = "Couldn't open folder: \(error.localizedDescription)"
+            return false
         }
     }
 
@@ -937,12 +1065,16 @@ final class NotesModel {
         cache: [String: (heads: [String], node: FolderNode)]
     ) async -> (tree: [FolderNode], newCache: [String: (heads: [String], node: FolderNode)]) {
         let rootUrls = Set(rootFolderUrls)
-        var visited = Set<String>()
+        var visiting = Set<String>()
         var newCache = cache
+        // The guard stops cycles, not repeats: a folder linked in two places
+        // is a full folder in both, and emptying the second is what made
+        // `node(for:)` answer with a folder that had nothing in it.
         func folderNode(url: String, name: String, parent: String?) async -> FolderNode {
-            guard visited.insert(url).inserted else {
+            guard visiting.insert(url).inserted else {
                 return FolderNode(url: url, name: name, kind: "folder", parentUrl: parent, children: [])
             }
+            defer { visiting.remove(url) }
             let currentHeads = await core.docHeads(url: url)
             if let cached = newCache[url], cached.heads == currentHeads {
                 let cachedChildren = cached.node.children ?? []
@@ -1067,7 +1199,14 @@ final class NotesModel {
         var index: [String: FolderNode] = [:]
         func walk(_ nodes: [FolderNode]) {
             for node in nodes {
-                index[node.url] = node
+                // A url can appear twice — a folder linked in two places, or
+                // the empty stub a cycle stops at. Whoever asks `node(for:)`
+                // means the occurrence with contents.
+                let existing = index[node.url]
+                if existing == nil
+                    || existing?.children?.isEmpty == true && node.children?.isEmpty == false {
+                    index[node.url] = node
+                }
                 if let children = node.children { walk(children) }
             }
         }
@@ -1413,6 +1552,10 @@ final class NotesModel {
             await spotlightIndex.reset()
         }
         spotlightBackfilled.removeAll()
+        spotlightHeads.removeAll()
+        spotlightHeadsDirty += 1
+        flushSpotlightHeads()
+        openBackfillGate()
         let richNotes = notes.filter { $0.kind == "rich" }
         backfillSemanticIndex(for: richNotes)
         backfillSpotlightIndex(for: richNotes)
@@ -1546,6 +1689,7 @@ final class NotesModel {
         guard !startupSettled else { return }
         startupSettled = true
         drainStartupWaiters()
+        openBackfillGate()
         Task { [weak self] in await self?.checkSmartNotebooks() }
         if deferredStartupRefresh {
             deferredStartupRefresh = false
@@ -1816,7 +1960,7 @@ final class NotesModel {
             Task { @MainActor [weak self] in
                 let state = await Task.detached { core.configState(configUrl: configUrl) }.value
                 guard let self, let state else { return }
-                self.inboxUrl = state.inbox
+                if let inbox = state.inbox { self.inboxUrl = inbox }
                 self.calendarFolderUrl = state.calendar
                 if state.smart != self.smartNotebooks {
                     self.smartNotebooks = state.smart
@@ -1832,6 +1976,7 @@ final class NotesModel {
                 if state.quickNoteConfigured, state.quickNote != self.quickNoteUrl {
                     self.applyQuickNote(state.quickNote)
                 }
+                self.applyConfigFocusSets(state)
                 if !state.folders.isEmpty, state.folders != self.rootFolderUrls {
                     self.rootFolderUrls = state.folders
                     self.persistRoots()
@@ -2216,6 +2361,9 @@ final class NotesModel {
         spotlightIndexTasks[url] = nil
         spotlightIndexTokens[url] = nil
         spotlightBackfilled.remove(url)
+        spotlightHeads[url] = nil
+        spotlightHeadsDirty += 1
+        backfillQueue.removeAll { $0.url == url }
         previewUpdateTasks[url]?.cancel()
         previewUpdateTasks[url] = nil
         previewUpdateTokens[url] = nil
@@ -2268,12 +2416,15 @@ final class NotesModel {
         ExternalBrowser.open(url)
     }
 
-    func documentKind(for url: String) async -> String? {
+    /// Throws when the url doesn't name a document this device can open — a
+    /// mistyped deep link, or a doc no peer has. Opening an editor onto that is
+    /// worse than saying so.
+    func documentKind(for url: String) async throws -> String? {
         if core == nil {
             await start()
         }
         guard let core else { return nil }
-        return try? await core.documentKind(url: url)
+        return try await core.documentKind(url: url)
     }
 
     func rememberPatchworkDocument(_ url: String) {
@@ -2309,13 +2460,23 @@ final class NotesModel {
         let folders = children.filter { $0.kind == "folder" }
         let notes = children.filter { $0.kind != "folder" }
         guard let order = childOrder[folderUrl], !order.isEmpty else { return folders + notes }
-        var byUrl = Dictionary(uniqueKeysWithValues: notes.map { ($0.url, $0) })
-        let ordered: [FolderNode] = order.compactMap { byUrl.removeValue(forKey: $0) }
+        var byUrl: [String: FolderNode] = [:]
+        var remaining: [String: Int] = [:]
+        for note in notes {
+            byUrl[note.url] = note
+            remaining[note.url, default: 0] += 1
+        }
+        func take(_ url: String) -> FolderNode? {
+            guard let count = remaining[url], count > 0 else { return nil }
+            remaining[url] = count - 1
+            return byUrl[url]
+        }
+        let ordered: [FolderNode] = order.compactMap(take)
         // Notes the stored order has never seen — made since it was written,
         // or arrived from another device — go wherever new notes go. Pinning
         // them to the end regardless made a folder that had once been dragged
         // into shape ignore the setting.
-        let unplaced = notes.filter { byUrl[$0.url] != nil }
+        let unplaced = notes.compactMap { take($0.url) }
         guard !unplaced.isEmpty else { return folders + ordered }
         return folders + (newNoteAtTop(in: folderUrl) ? unplaced + ordered : ordered + unplaced)
     }
@@ -2365,6 +2526,18 @@ final class NotesModel {
         } else {
             urls.append(url)
         }
+        childOrder[folderUrl] = urls
+    }
+
+    /// Puts a note at the head of a folder's order — a drop above everything
+    /// the folder shows. Same shape as `placeChild(_:after:in:)`: the note
+    /// need not be in the tree yet.
+    func placeChild(_ url: String, atTopOf folderUrl: String) {
+        var urls = orderedChildren(node(for: folderUrl)?.children ?? [], in: folderUrl)
+            .filter { $0.kind != "folder" }
+            .map(\.url)
+        urls.removeAll { $0 == url }
+        urls.insert(url, at: 0)
         childOrder[folderUrl] = urls
     }
 
@@ -2488,16 +2661,22 @@ final class NotesModel {
             await start()
         }
         guard let core else { return nil }
+        defer { openBackfillGate() }
         let start = Date()
+        Self.selectLog("core snapshot begin")
         try? await core.openNote(url: url)
         defer { try? core.closeNote(url: url) }
         guard let snapshot = try? await core.noteSpansSnapshot(url: url),
               !snapshot.heads.isEmpty
         else {
-            Self.bootLog("note snapshot empty ms=\(Int(Date().timeIntervalSince(start) * 1000))")
+            let ms = Int(Date().timeIntervalSince(start) * 1000)
+            Self.bootLog("note snapshot empty ms=\(ms)")
+            Self.selectLog("core snapshot empty ms=\(ms)")
             return nil
         }
-        Self.bootLog("note snapshot loaded from core ms=\(Int(Date().timeIntervalSince(start) * 1000))")
+        let ms = Int(Date().timeIntervalSince(start) * 1000)
+        Self.bootLog("note snapshot loaded from core ms=\(ms)")
+        Self.selectLog("core snapshot end ms=\(ms)")
         return snapshot
     }
 
@@ -2539,7 +2718,6 @@ final class NotesModel {
         return snapshot
     }
 
-    #if os(macOS)
     func renderedSnapshot(for url: String, heads: [String]) async -> NSAttributedString {
         if !heads.isEmpty {
             let key = HistorySnapshotKey(url: url, heads: heads)
@@ -2642,7 +2820,6 @@ final class NotesModel {
         }
         return marked
     }
-    #endif
 
     func revertNote(_ url: String, to heads: [String]) async {
         let snapshot = await spansSnapshot(for: url, heads: heads)
@@ -3056,15 +3233,73 @@ final class NotesModel {
             .filter { liveUrls[$0.url] != nil && (allowed?.contains($0.url) ?? true) }
     }
 
+    private struct BackfillJob: Sendable {
+        enum Kind: Sendable { case semantic, file, spotlight }
+        let kind: Kind
+        let url: String
+        let name: String?
+    }
+
+    /// Backfill runs as one bounded drain rather than a task per note: a cold
+    /// boot has hundreds of them, and the editor's first snapshot has to reach
+    /// the core before any of it.
+    private func enqueueBackfill(_ jobs: [BackfillJob]) {
+        guard !jobs.isEmpty else { return }
+        backfillQueue.append(contentsOf: jobs)
+        startBackfillDrain()
+    }
+
+    /// Opened by the first note served, or by the core finishing its walk when
+    /// no note is waiting on one.
+    private func openBackfillGate() {
+        guard !backfillGateOpen else { return }
+        backfillGateOpen = true
+        startBackfillDrain()
+    }
+
+    private func nextBackfillJob() -> BackfillJob? {
+        backfillQueue.isEmpty ? nil : backfillQueue.removeFirst()
+    }
+
+    private func startBackfillDrain() {
+        guard backfillGateOpen, backfillTask == nil, !backfillQueue.isEmpty else { return }
+        backfillTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1200))
+            guard let self, !Task.isCancelled else { return }
+            await withTaskGroup(of: Void.self) { group in
+                var running = 0
+                while !Task.isCancelled, let job = self.nextBackfillJob() {
+                    if running == Self.backfillConcurrency {
+                        await group.next()
+                        running -= 1
+                    }
+                    group.addTask { await self.runBackfill(job) }
+                    running += 1
+                }
+            }
+            self.flushSpotlightHeads()
+            self.backfillTask = nil
+            self.startBackfillDrain()
+        }
+    }
+
+    private nonisolated func runBackfill(_ job: BackfillJob) async {
+        switch job.kind {
+        case .semantic: await indexSemantically(url: job.url, name: job.name, token: nil)
+        case .file: await indexFileSemantically(url: job.url, name: job.name, token: nil)
+        case .spotlight: await indexForSpotlight(url: job.url, name: job.name, token: nil)
+        }
+    }
+
     /// Notes the index has never seen — everything else is kept current by
     /// docChanged and the edit paths, so a refresh must not re-embed the world.
     private func backfillSemanticIndex(for notes: [NoteInfo]) {
         Task { [weak self, semanticSearch] in
             let known = await semanticSearch.contextIndexedUrls()
             guard let self else { return }
-            for note in notes where !known.contains(note.url) {
-                self.scheduleSemanticIndex(url: note.url, name: note.name)
-            }
+            self.enqueueBackfill(notes.filter { !known.contains($0.url) }.map {
+                BackfillJob(kind: .semantic, url: $0.url, name: $0.name)
+            })
             await self.reindexCalendarNotes(notes)
         }
     }
@@ -3114,9 +3349,9 @@ final class NotesModel {
         Task { [weak self, semanticSearch] in
             let known = await semanticSearch.indexedUrls()
             guard let self else { return }
-            for file in files where !known.contains(file.url) {
-                self.scheduleFileSemanticIndex(url: file.url, name: file.name)
-            }
+            self.enqueueBackfill(files.filter { !known.contains($0.url) }.map {
+                BackfillJob(kind: .file, url: $0.url, name: $0.name)
+            })
         }
     }
 
@@ -3134,7 +3369,7 @@ final class NotesModel {
         }
     }
 
-    private func indexFileSemantically(url: String, name: String?, token: UUID) async {
+    private func indexFileSemantically(url: String, name: String?, token: UUID?) async {
         guard let core else { return }
         let (resolvedName, text) = await Task.detached {
             let n = name ?? core.assetInfo(url: url)?.name ?? ""
@@ -3150,17 +3385,32 @@ final class NotesModel {
             }
             return (n, parts.joined(separator: "\n"))
         }.value
-        guard semanticIndexTokens[url] == token, !Task.isCancelled else { return }
+        if let token, semanticIndexTokens[url] != token { return }
+        guard !Task.isCancelled else { return }
         await semanticSearch.indexFile(url: url, name: resolvedName, text: text)
     }
 
     /// Only notes this launch hasn't queued yet — docChanged keeps changed
     /// notes current, so a refresh must not re-index the whole corpus.
     private func backfillSpotlightIndex(for notes: [NoteInfo]) {
-        for note in notes where !spotlightBackfilled.contains(note.url) {
+        enqueueBackfill(notes.compactMap { note in
+            guard !spotlightBackfilled.contains(note.url) else { return nil }
             spotlightBackfilled.insert(note.url)
-            scheduleSpotlightIndex(url: note.url, name: note.name)
-        }
+            return BackfillJob(kind: .spotlight, url: note.url, name: note.name)
+        })
+    }
+
+    private func markSpotlightIndexed(_ url: String, heads: String) {
+        guard !heads.isEmpty, spotlightHeads[url] != heads else { return }
+        spotlightHeads[url] = heads
+        spotlightHeadsDirty += 1
+        if spotlightHeadsDirty >= 50 { flushSpotlightHeads() }
+    }
+
+    private func flushSpotlightHeads() {
+        guard spotlightHeadsDirty > 0 else { return }
+        spotlightHeadsDirty = 0
+        UserDefaults.standard.set(spotlightHeads, forKey: Self.spotlightHeadsKey)
     }
 
     private func scheduleSemanticIndex(url: String, name: String? = nil) {
@@ -3177,10 +3427,11 @@ final class NotesModel {
         }
     }
 
-    private func indexSemantically(url: String, name: String?, token: UUID) async {
+    private func indexSemantically(url: String, name: String?, token: UUID?) async {
         guard let core else { return }
         guard let row = await core.noteContent(url: url), row.kind == "rich" else { return }
-        guard semanticIndexTokens[url] == token, !Task.isCancelled else { return }
+        if let token, semanticIndexTokens[url] != token { return }
+        guard !Task.isCancelled else { return }
         CalendarLinks.set(row.eventIds, for: url)
         let resolvedName = row.title.isEmpty
             ? (name ?? node(for: url)?.displayName ?? "")
@@ -3207,10 +3458,12 @@ final class NotesModel {
         }
     }
 
-    private func indexForSpotlight(url: String, name: String?, token: UUID) async {
+    private func indexForSpotlight(url: String, name: String?, token: UUID?) async {
         guard let core else { return }
         guard let row = await core.noteContent(url: url), row.kind == "rich" else { return }
-        guard spotlightIndexTokens[url] == token, !Task.isCancelled else { return }
+        if !row.heads.isEmpty, spotlightHeads[url] == row.heads { return }
+        if let token, spotlightIndexTokens[url] != token { return }
+        guard !Task.isCancelled else { return }
         let resolvedName = row.title.isEmpty
             ? (name ?? node(for: url)?.displayName ?? "")
             : row.title
@@ -3221,6 +3474,7 @@ final class NotesModel {
             eventStart: row.eventStart > 0 ? Date(timeIntervalSince1970: TimeInterval(row.eventStart)) : nil,
             eventEnd: row.eventEnd > 0 ? Date(timeIntervalSince1970: TimeInterval(row.eventEnd)) : nil
         )
+        markSpotlightIndexed(url, heads: row.heads)
     }
 
     private func schedulePreviewUpdate(url: String) {
@@ -4142,6 +4396,10 @@ final class NotesModel {
     /// been told otherwise. Unset means the bottom.
     nonisolated static let newNoteAtTopKey = "newNoteAtTop"
 
+    /// The account's inbox folder, remembered so the new-note paths know
+    /// their target before the account config has loaded.
+    nonisolated static let inboxUrlKey = "inboxUrl"
+
     nonisolated static var importsTextFilesAsNotes: Bool {
         UserDefaults.standard.object(forKey: importAsNotesKey) as? Bool ?? true
     }
@@ -4378,14 +4636,54 @@ final class NotesModel {
 
 private final class DelegateBridge: CoreDelegate {
     nonisolated(unsafe) private weak var model: NotesModel?
+    private let lock = NSLock()
+    nonisolated(unsafe) private var pendingDocs: [String] = []
+    nonisolated(unsafe) private var pendingDocSet: Set<String> = []
+    nonisolated(unsafe) private var pendingEvents: [String] = []
+    nonisolated(unsafe) private var flushScheduled = false
 
     init(model: NotesModel) {
         self.model = model
     }
 
-    func onDocChanged(url: String) {
+    /// Sync can announce the same handful of docs hundreds of times a second.
+    /// One main-actor hop per announcement is what makes that a hang, so the
+    /// bridge buffers off the main actor and delivers a deduplicated batch.
+    private func enqueue(_ work: (inout [String], inout Set<String>, inout [String]) -> Void) {
+        lock.lock()
+        work(&pendingDocs, &pendingDocSet, &pendingEvents)
+        if pendingEvents.count > 200 {
+            pendingEvents.removeFirst(pendingEvents.count - 200)
+        }
+        let schedule = !flushScheduled
+        flushScheduled = true
+        lock.unlock()
+        guard schedule else { return }
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(50))
+            self?.flush()
+        }
+    }
+
+    private func flush() {
+        lock.lock()
+        let docs = pendingDocs
+        let events = pendingEvents
+        pendingDocs = []
+        pendingDocSet = []
+        pendingEvents = []
+        flushScheduled = false
+        lock.unlock()
+        guard !docs.isEmpty || !events.isEmpty else { return }
         Task { @MainActor [model] in
-            model?.docChanged(url: url)
+            for message in events { model?.appendSyncEvent(message) }
+            for url in docs { model?.docChanged(url: url) }
+        }
+    }
+
+    func onDocChanged(url: String) {
+        enqueue { docs, seen, _ in
+            if seen.insert(url).inserted { docs.append(url) }
         }
     }
 
@@ -4403,9 +4701,7 @@ private final class DelegateBridge: CoreDelegate {
     }
 
     func onSyncEvent(message: String) {
-        Task { @MainActor [model] in
-            model?.appendSyncEvent(message)
-        }
+        enqueue { _, _, events in events.append(message) }
     }
 
     func onEphemeralMessage(url: String, payload: Data) {

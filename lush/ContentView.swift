@@ -13,6 +13,7 @@ enum NavRoute: Hashable {
     case folderNotebook(String)
     case note(String)
     case patchwork(String)
+    case file(String)
     case script(String)
     case recents
     case smart(String)
@@ -78,6 +79,29 @@ enum MainWindowTabs {
         routedSelection = selection
         detached.insert(route.id)
         openWindow(id: "main", value: route)
+    }
+
+    static var windows: [NSWindow] {
+        NSApp.windows.filter { $0.identifier?.rawValue.hasPrefix("main") == true }
+    }
+
+    /// Bring the app forward on an existing main window, making one only when
+    /// there is none. Menu bar and dock actions land in the window she already
+    /// has rather than piling up new ones.
+    static func reveal(using openWindow: OpenWindowAction) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.unhide(nil)
+        let existing = windows
+        if existing.isEmpty {
+            open(selection: nil, using: openWindow)
+        } else {
+            for window in existing where window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            let front = existing.first { $0.isKeyWindow } ?? existing.last
+            front?.makeKeyAndOrderFront(nil)
+        }
+        NSApp.activate()
     }
 
     static func claimRoute(_ selection: String?) {
@@ -240,6 +264,7 @@ struct ContentView: View {
     @State private var patchworkCreateRequest: PatchworkCreateRequest?
     @State private var smartEditor: SmartNotebookEdit?
     @State private var folderSettingsTarget: FolderNode?
+    @State private var unopenableUrl: String?
     #if os(macOS)
     @Environment(\.openWindow) private var openWindow
     @State private var selectedItemUrls: Set<String> = []
@@ -259,6 +284,8 @@ struct ContentView: View {
     @FocusState private var sidebarFocused: Bool
     @FocusState private var searchFocused: Bool
     @State private var expanded: Set<String> = []
+    @State private var notebookRows: [SidebarRow] = []
+    @State private var notebookRowShapes: [SidebarRowShape] = []
     @State private var revealTarget: String?
     @State private var moveTarget: MoveTarget?
     @State private var pinnedExpanded = true
@@ -268,8 +295,6 @@ struct ContentView: View {
     @State private var rightSidebarVisible = false
     @State private var rightSidebarTab: RightSidebarTab = .history
     @AppStorage("rightSidebarWidth") private var rightSidebarWidth: Double = 280
-    @State private var rightSidebarDragStart: Double?
-    @State private var rightSidebarLiveWidth: Double?
     @State private var selectedHistoryEntry: DocHistoryEntry?
     @State private var sidebarHistory: [SidebarHistoryEntry] = []
     @State private var sidebarHistoryIndex = -1
@@ -278,6 +303,7 @@ struct ContentView: View {
     @State private var appliedInitialRoute = false
     @State private var initialRouteSelection: String?
     @State private var hostWindow: NSWindow?
+    @State private var openFromUrlPresented = false
     private let initialRoute: MainWindowRoute?
 
     private static let expandedKey = "expandedFolders"
@@ -338,11 +364,10 @@ struct ContentView: View {
             let deferred = deferredSidebarTag
             deferredSidebarTag = nil
             guard selectedItemUrls.count == 1, let tag = selectedItemUrls.first else { return }
-            guard !tag.hasPrefix("smart:"), tag != Agenda.sidebarTag, tag != Agenda.meetingNotesTag,
-                  tag != NotesMap.sidebarTag
-            else { return }
+            guard !Self.isPseudoTag(tag) else { return }
             guard !initialSelection else { return }
             let delay = deferred == tag ? 80 : 0
+            NotesModel.selectBegin(Self.sidebarUrl(tag), "selection observed delay=\(delay)ms")
             scheduleSidebarSelection(Self.sidebarUrl(tag), delay: delay)
         }
         .onChange(of: model.activeEditor?.padded) { _, padded in
@@ -419,6 +444,17 @@ struct ContentView: View {
         }
         .sheet(item: $patchworkCreateRequest) { request in
             patchworkCreateSheet(request)
+        }
+        .sheet(isPresented: $openFromUrlPresented) {
+            OpenFromUrlView { url in
+                Task { await openDispatched(url) }
+            }
+        }
+        .alert("Couldn't Open That Link", isPresented: unopenablePresented) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(unopenableUrl.map { "Nothing here answers to \($0)." }
+                ?? "That link doesn't name a document on this device.")
         }
         .fileImporter(
             isPresented: Binding(
@@ -515,8 +551,18 @@ struct ContentView: View {
         .sheet(item: $patchworkCreateRequest) { request in
             patchworkCreateSheet(request)
         }
+        .alert("Couldn't Open That Link", isPresented: unopenablePresented) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(unopenableUrl.map { "Nothing here answers to \($0)." }
+                ?? "That link doesn't name a document on this device.")
+        }
         .statusNotice()
         #endif
+    }
+
+    private var unopenablePresented: Binding<Bool> {
+        Binding(get: { unopenableUrl != nil }, set: { if !$0 { unopenableUrl = nil } })
     }
 
     private var incomingContentBinding: Binding<IncomingContent?> {
@@ -595,8 +641,13 @@ struct ContentView: View {
         case .note(let url):
             Task { await openDispatched(url) }
         case .folder(let url):
-            Task { await model.selectFolder(url) }
-            openFolder(url)
+            Task {
+                if await model.selectFolder(url) {
+                    openFolder(url)
+                } else {
+                    unopenableUrl = url
+                }
+            }
         case .calendar(let day, let item):
             AgendaStore.shared.focusItem = item
             AgendaStore.shared.focusDay = day.map { Calendar.current.startOfDay(for: $0) }
@@ -625,10 +676,15 @@ struct ContentView: View {
             Task { await model.drainSharedIntake() }
         case .shortcutsHelp:
             break
+        case .openFromUrl:
+            #if os(macOS)
+            openFromUrlPresented = true
+            #endif
         }
     }
 
     private func open(_ url: String) {
+        NotesModel.selectBegin(url, "open")
         #if os(macOS)
         selectedDocumentUrl = url
         model.selectedNoteUrl = url
@@ -639,15 +695,25 @@ struct ContentView: View {
     }
 
     private func openDispatched(_ url: String) async {
+        NotesModel.selectBegin(url, "openDispatched")
         let kind: String?
         if let known = model.node(for: url)?.kind {
             kind = known
         } else {
-            kind = await model.documentKind(for: url)
+            do {
+                kind = try await model.documentKind(for: url)
+            } catch {
+                unopenableUrl = url
+                return
+            }
         }
+        NotesModel.selectLog("kind resolved \(kind ?? "nil")")
         switch kind {
         case "folder":
-            await model.selectFolder(url)
+            guard await model.selectFolder(url) else {
+                unopenableUrl = url
+                return
+            }
             openFolder(url)
         case "lush:script":
             #if os(macOS)
@@ -658,12 +724,12 @@ struct ContentView: View {
         case "rich", "lush":
             model.pendingFocusUrl = url
             open(url)
-        case .some(_):
+        case .some(let kind):
             model.rememberPatchworkDocument(url)
             #if os(macOS)
             open(url)
             #else
-            openMobile(.patchwork(url))
+            openMobile(kind == "file" ? .file(url) : .patchwork(url))
             #endif
         case nil:
             model.pendingFocusUrl = url
@@ -714,6 +780,8 @@ struct ContentView: View {
                     .onAppear { model.selectedNoteUrl = url }
             case .patchwork(let url):
                 PatchworkDetail(docUrl: url)
+            case .file(let url):
+                FileDetail(docUrl: url)
             case .script(let url):
                 ScriptEditorView(url: url)
                     .environment(model)
@@ -758,6 +826,10 @@ struct ContentView: View {
 
 
     private var sidebarList: some View {
+        sidebarKeyHandlers(sidebarSearchHandlers(sidebarChangeHandlers(sidebarListBase)))
+    }
+
+    private var sidebarListBase: some View {
         List {
             if searchQueryText.isEmpty {
                 ForEach(sectionOrder, id: \.self) { section in
@@ -818,13 +890,26 @@ struct ContentView: View {
             )
         }
         .navigationSplitViewColumnWidth(min: 180, ideal: 230)
+    }
+
+    private func sidebarChangeHandlers(_ base: some View) -> some View {
+        base
         .onChange(of: model.folderTree, initial: true) {
             seedRootExpansion()
+            rebuildNotebookRows()
             resolveSelectionRows()
         }
         .onChange(of: expanded) {
+            rebuildNotebookRows()
             resolveSelectionRows()
         }
+        .onChange(of: model.childOrder) { rebuildNotebookRows() }
+        .onChange(of: model.folderSettings) { rebuildNotebookRows() }
+        .onChange(of: model.focus.state?.shownFolderUrls) { rebuildNotebookRows() }
+    }
+
+    private func sidebarSearchHandlers(_ base: some View) -> some View {
+        base
         .onChange(of: searchText) { oldValue, newValue in
             let preserve = preserveSearchInputOnce
             preserveSearchInputOnce = false
@@ -850,55 +935,68 @@ struct ContentView: View {
         .onChange(of: model.smartNotebooks, initial: true) {
             model.refreshSmartHits()
         }
-        .onKeyPress(.return) {
-            guard renamingUrl == nil,
-                  selectedItemUrls.count == 1,
-                  let tag = selectedItemUrls.first
-            else { return .ignored }
-            let selected = Self.sidebarUrl(tag)
-            if let node = model.node(for: selected), node.kind == "folder" {
-                setExpanded(!expanded.contains(selected), for: selected)
-            } else {
-                Task { await model.selectItem(selected) }
-            }
-            return .handled
-        }
+    }
+
+    private func sidebarKeyHandlers(_ base: some View) -> some View {
+        base
+        .onKeyPress(.return, action: sidebarReturnKey)
         .onKeyPress(.upArrow) { moveSidebarSelection(by: -1) }
         .onKeyPress(.downArrow) { moveSidebarSelection(by: 1) }
-        .onKeyPress { press in
-            guard press.modifiers == .control else { return .ignored }
-            if press.characters == "p" { return moveSidebarSelection(by: -1) }
-            if press.characters == "n" { return moveSidebarSelection(by: 1) }
-            return .ignored
-        }
-        .onKeyPress(.space) {
-            guard renamingUrl == nil,
-                  selectedItemUrls.count == 1,
-                  let tag = selectedItemUrls.first
-            else { return .ignored }
-            if tag.hasPrefix("smart:") {
-                let id = String(tag.dropFirst(6))
-                setSmartExpanded(!smartExpanded.contains(id), id: id)
-                return .handled
-            }
-            let selected = Self.sidebarUrl(tag)
-            guard let node = model.node(for: selected), node.kind == "folder" else { return .ignored }
-            setExpanded(!expanded.contains(selected), for: selected)
-            return .handled
-        }
-        .onKeyPress(.delete) {
-            guard renamingUrl == nil, !selectedItemUrls.isEmpty else { return .ignored }
-            for tag in selectedItemUrls {
-                let url = Self.sidebarUrl(tag)
-                if let node = model.node(for: url), node.parentUrl != nil {
-                    model.removeEntry(parentUrl: node.parentUrl, url: url)
-                }
-            }
-            return .handled
-        }
+        .onKeyPress(action: sidebarControlKeys)
+        .onKeyPress(.space, action: sidebarSpaceKey)
+        .onKeyPress(.delete, action: sidebarDeleteKey)
         .focused($sidebarFocused)
         .foregroundStyle(Color.primary)
         .tint(Color.lushPink)
+        .tint(Color(red: 1.0, green: 0.412, blue: 0.647))
+    }
+
+    private func sidebarReturnKey() -> KeyPress.Result {
+        guard renamingUrl == nil,
+              selectedItemUrls.count == 1,
+              let tag = selectedItemUrls.first
+        else { return .ignored }
+        let selected = Self.sidebarUrl(tag)
+        if let node = model.node(for: selected), node.kind == "folder" {
+            setExpanded(!expanded.contains(selected), for: selected)
+        } else {
+            Task { await model.selectItem(selected) }
+        }
+        return .handled
+    }
+
+    private func sidebarControlKeys(_ press: KeyPress) -> KeyPress.Result {
+        guard press.modifiers == .control else { return .ignored }
+        if press.characters == "p" { return moveSidebarSelection(by: -1) }
+        if press.characters == "n" { return moveSidebarSelection(by: 1) }
+        return .ignored
+    }
+
+    private func sidebarSpaceKey() -> KeyPress.Result {
+        guard renamingUrl == nil,
+              selectedItemUrls.count == 1,
+              let tag = selectedItemUrls.first
+        else { return .ignored }
+        if tag.hasPrefix("smart:") {
+            let id = String(tag.dropFirst(6))
+            setSmartExpanded(!smartExpanded.contains(id), id: id)
+            return .handled
+        }
+        let selected = Self.sidebarUrl(tag)
+        guard let node = model.node(for: selected), node.kind == "folder" else { return .ignored }
+        setExpanded(!expanded.contains(selected), for: selected)
+        return .handled
+    }
+
+    private func sidebarDeleteKey() -> KeyPress.Result {
+        guard renamingUrl == nil, !selectedItemUrls.isEmpty else { return .ignored }
+        for tag in selectedItemUrls {
+            let url = Self.sidebarUrl(tag)
+            if let node = model.node(for: url), node.parentUrl != nil {
+                model.removeEntry(parentUrl: node.parentUrl, url: url)
+            }
+        }
+        return .handled
     }
 
     private func focusCurrentNoteSearch() {
@@ -950,11 +1048,13 @@ struct ContentView: View {
         sidebarSelectionTask = Task {
             if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
             guard !Task.isCancelled else { return }
+            NotesModel.selectLog("sidebar selection task begin")
             if let node = model.node(for: url), node.kind == "folder" {
                 await model.selectFolder(url)
             } else {
                 await model.selectItem(url)
             }
+            NotesModel.selectLog("model selectItem done")
         }
     }
 
@@ -966,6 +1066,8 @@ struct ContentView: View {
             case .calendar:
                 tags.append(Agenda.sidebarTag)
                 tags.append(NotesMap.sidebarTag)
+            case .recents:
+                tags.append(Self.recentsTag)
             case .pinned:
                 if pinnedExpanded {
                     tags += model.pinnedNodes.map { "pinned:\($0.url)" }
@@ -982,18 +1084,7 @@ struct ContentView: View {
                 }
             case .notebooks:
                 guard !collapsedSections.contains(section.rawValue) else { continue }
-                func append(_ nodes: [FolderNode], path: String) {
-                    for row in Self.sidebarRows(nodes, path: path) {
-                        tags.append(row.id)
-                        if row.node.kind == "folder", expanded.contains(row.node.url) {
-                            append(
-                                model.orderedChildren(row.node.children ?? [], in: row.node.url),
-                                path: row.id
-                            )
-                        }
-                    }
-                }
-                append(model.visibleFolderTree, path: "")
+                tags += notebookRows.map(\.id)
             }
         }
         return tags
@@ -1064,6 +1155,13 @@ struct ContentView: View {
                 .listRowBackground(
                     selectionBackground(url: NotesMap.sidebarTag, tag: NotesMap.sidebarTag)
                 )
+        case .recents:
+            recentsRow
+                .modifier(SectionDragReorder(section: .recents, order: $sectionOrder))
+                .listRowInsets(sidebarRowInsets(depth: 0))
+                .listRowBackground(
+                    selectionBackground(url: Self.recentsTag, tag: Self.recentsTag)
+                )
         case .pinned:
             if !model.pinnedNodes.isEmpty {
                 pinnedRootRow
@@ -1099,7 +1197,9 @@ struct ContentView: View {
         case .notebooks:
             sectionHeader("Notebooks", section: .notebooks)
             if !collapsedSections.contains(SidebarSection.notebooks.rawValue) {
-                nodeRows(model.visibleFolderTree)
+                ForEach(notebookRows) { row in
+                    notebookRow(row)
+                }
             }
         }
     }
@@ -1194,8 +1294,36 @@ struct ContentView: View {
             .listRowInsets(sidebarRowInsets(depth: 0))
     }
 
+    private var recentsRow: some View {
+        Label("Recents", systemImage: "clock")
+            .font(.title3.weight(.medium))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            .padding(.top, 8)
+            .padding(.bottom, 5)
+            .padding(.trailing, sidebarTrailingGutter)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .simultaneousGesture(TapGesture().onEnded {
+                selectSidebarRow(Self.recentsTag)
+            })
+            .contextMenu {
+                Button {
+                    MainWindowTabs.open(selection: Self.recentsTag, using: openWindow)
+                } label: {
+                    Label("Open in New Tab", systemImage: "plus.square.on.square")
+                }
+            }
+            .tag(Self.recentsTag)
+            .listRowInsets(sidebarRowInsets(depth: 0))
+    }
+
     private var calendarSelected: Bool {
         selectedItemUrls.count == 1 && selectedItemUrls.first == Agenda.sidebarTag
+    }
+
+    private var recentsSelected: Bool {
+        selectedItemUrls.count == 1 && selectedItemUrls.first == Self.recentsTag
     }
 
     private var meetingNotesSelected: Bool {
@@ -1227,70 +1355,145 @@ struct ContentView: View {
 
     private func pinnedNoteRow(_ node: FolderNode) -> some View {
         let tag = "pinned:\(node.url)"
-        return NoteRowView(node: node, showFolder: true)
+        return KeyedSidebarRow(key: noteRowKey(node, depth: 1, tag: tag)) {
+            pinnedNoteRowBody(node, tag: tag)
+        }
+            .equatable()
+            .id(tag)
+            .listRowInsets(sidebarRowInsets(depth: 1))
+            .listRowBackground(selectionBackground(url: node.url, tag: tag))
+    }
+
+    private func pinnedNoteRowBody(_ node: FolderNode, tag: String) -> some View {
+        NoteRowView(node: node, showFolder: true)
             .padding(.trailing, sidebarTrailingGutter)
             .padding(.leading, 12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
             .tag(tag)
-            .id(tag)
             .gesture(PrimaryClickGesture { selectSidebarRow(tag) })
             .onDrag({ SidebarDrag.provider(node.url, kind: .item) }, preview: {
                 DragPreviewView(name: node.displayName)
             })
             .modifier(PinReorderTarget(url: node.url, model: model))
-            .listRowInsets(sidebarRowInsets(depth: 1))
-            .listRowBackground(selectionBackground(url: node.url, tag: tag))
             .contextMenu {
                 singleNoteContextMenu(for: node, showInFolder: true)
             }
     }
 
-    private func nodeRows(_ nodes: [FolderNode], depth: Int = 0, path: String = "") -> AnyView {
-        AnyView(
-            ForEach(Self.sidebarRows(nodes, path: path)) { row in
-                let node = row.node
-                if node.kind == "folder" {
-                    folderRow(for: node, depth: depth, tag: row.id)
-                        .tag(row.id)
-                        .listRowInsets(sidebarRowInsets(depth: depth))
-                        .listRowBackground(selectionBackground(url: node.url, tag: row.id))
-                    if expanded.contains(node.url) {
-                        nodeRows(
-                            model.orderedChildren(node.children ?? [], in: node.url),
-                            depth: depth + 1,
-                            path: row.id
-                        )
-                    }
-                } else {
-                    noteRow(for: node, depth: depth, tag: row.id)
-                        .listRowInsets(sidebarRowInsets(depth: depth))
-                        .listRowBackground(selectionBackground(url: node.url, tag: row.id))
-                }
+    @ViewBuilder
+    private func notebookRow(_ row: SidebarRow) -> some View {
+        let node = row.node
+        if node.kind == "folder" {
+            KeyedSidebarRow(key: folderRowKey(node, depth: row.depth, tag: row.id)) {
+                folderRow(for: node, depth: row.depth, tag: row.id)
             }
+                .equatable()
+                .tag(row.id)
+                .listRowInsets(sidebarRowInsets(depth: row.depth))
+                .listRowBackground(selectionBackground(url: node.url, tag: row.id))
+        } else {
+            KeyedSidebarRow(key: noteRowKey(node, depth: row.depth, tag: row.id)) {
+                noteRow(for: node, depth: row.depth, tag: row.id)
+            }
+                .equatable()
+                .listRowInsets(sidebarRowInsets(depth: row.depth))
+                .listRowBackground(selectionBackground(url: node.url, tag: row.id))
+        }
+    }
+
+    /// The outline is unfolded here rather than by nesting the list inside
+    /// itself: one flat run of rows carrying their own depth, so the list walks
+    /// them in a line instead of descending a tree per row.
+    ///
+    /// The run is held in state and rebuilt from its inputs rather than walked
+    /// again per publish: a sync that lands a note in a folded folder moves the
+    /// tree without moving a single visible row. The rebuilt run replaces the
+    /// old one only where it draws differently, so the rows keep their
+    /// instances across a publish that changed nothing they show.
+    private func rebuildNotebookRows() {
+        var rows: [SidebarRow] = []
+        func walk(_ nodes: [FolderNode], depth: Int, path: String) {
+            for row in Self.sidebarRows(nodes, depth: depth, path: path) {
+                rows.append(row)
+                guard row.node.kind == "folder", expanded.contains(row.node.url) else { continue }
+                walk(
+                    model.orderedChildren(row.node.children ?? [], in: row.node.url),
+                    depth: depth + 1,
+                    path: row.id
+                )
+            }
+        }
+        walk(model.visibleFolderTree, depth: 0, path: "")
+        let shapes = rows.map(notebookRowShape)
+        guard shapes != notebookRowShapes else { return }
+        notebookRowShapes = shapes
+        notebookRows = rows
+    }
+
+    /// Everything a notebook row draws from its node. A node carries its whole
+    /// subtree, but a row only ever shows these, so two runs that agree here
+    /// draw the same and the older one can stay.
+    private func notebookRowShape(_ row: SidebarRow) -> SidebarRowShape {
+        let node = row.node
+        return SidebarRowShape(
+            id: row.id,
+            depth: row.depth,
+            url: node.url,
+            name: node.name,
+            kind: node.kind,
+            parentUrl: node.parentUrl,
+            count: node.kind == "folder" && model.folderSettings(for: node.url).showCount
+                ? model.folderNoteCount(node)
+                : nil
         )
     }
 
     /// The same item can sit in a folder more than once, so a row is named by
     /// where it is, not by what it holds. Two copies are two selections.
-    private static func sidebarRows(_ nodes: [FolderNode], path: String) -> [SidebarRow] {
+    private static func sidebarRows(_ nodes: [FolderNode], depth: Int, path: String) -> [SidebarRow] {
         nodes.enumerated().map {
-            SidebarRow(id: "\(path)\u{1}\($0.offset)\u{1}\($0.element.url)", node: $0.element)
+            SidebarRow(
+                id: "\(path)\u{1}\($0.offset)\u{1}\($0.element.url)",
+                node: $0.element,
+                depth: depth
+            )
         }
+    }
+
+    private func folderRowKey(_ node: FolderNode, depth: Int, tag: String) -> SidebarRowKey {
+        SidebarRowKey(
+            tag: tag,
+            url: node.url,
+            name: node.name,
+            kind: node.kind,
+            parentUrl: node.parentUrl,
+            depth: depth,
+            renameText: renamingUrl == node.url ? renameText : nil,
+            expanded: expanded.contains(node.url),
+            isRoot: model.rootFolderUrls.contains(node.url),
+            count: model.folderSettings(for: node.url).showCount
+                ? model.folderNoteCount(node)
+                : nil
+        )
+    }
+
+    private func noteRowKey(_ node: FolderNode, depth: Int, tag: String) -> SidebarRowKey {
+        SidebarRowKey(
+            tag: tag,
+            url: node.url,
+            name: node.name,
+            kind: node.kind,
+            parentUrl: node.parentUrl,
+            depth: depth,
+            renameText: renamingUrl == node.url ? renameText : nil,
+            selection: selectedItemUrls.contains(tag) ? selectedItemUrls : []
+        )
     }
 
     /// Where a url first shows up in the tree as it is currently unfolded.
     private func firstRowId(for url: String) -> String? {
-        func walk(_ nodes: [FolderNode], path: String) -> String? {
-            for row in Self.sidebarRows(nodes, path: path) {
-                if row.node.url == url { return row.id }
-                guard row.node.kind == "folder", expanded.contains(row.node.url) else { continue }
-                let children = model.orderedChildren(row.node.children ?? [], in: row.node.url)
-                if let hit = walk(children, path: row.id) { return hit }
-            }
-            return nil
-        }
-        return walk(model.visibleFolderTree, path: "")
+        notebookRows.first { $0.node.url == url }?.id
     }
 
     private func rowTag(for url: String) -> String {
@@ -1550,6 +1753,18 @@ struct ContentView: View {
         tag.contains("\u{1}") || tag.hasPrefix("pinned:") || tag.hasPrefix("smarthit:")
     }
 
+    /// Rows that stand for a screen rather than a document: they never resolve
+    /// to a url, and nothing that expects one should try.
+    nonisolated private static func isPseudoTag(_ tag: String) -> Bool {
+        tag.hasPrefix("smart:")
+            || tag == Agenda.sidebarTag
+            || tag == Agenda.meetingNotesTag
+            || tag == NotesMap.sidebarTag
+            || tag == recentsTag
+    }
+
+    nonisolated static let recentsTag = "lush:recents"
+
     nonisolated private static func sidebarUrl(_ tag: String) -> String {
         if tag.hasPrefix("pinned:") { return String(tag.dropFirst(7)) }
         if let sep = tag.lastIndex(of: "\u{1}") { return String(tag[tag.index(after: sep)...]) }
@@ -1727,6 +1942,7 @@ struct ContentView: View {
         } label: {
             Label("Search in \(node.displayName)…", systemImage: "magnifyingglass")
         }
+        PatchworkEditorButton(url: node.url)
         Divider()
         Button {
             folderSettingsTarget = node
@@ -1828,39 +2044,8 @@ struct ContentView: View {
             }
     }
 
-    private var rightSidebarDivider: some View {
-        Color.clear
-            .frame(width: 10)
-            .overlay {
-                Rectangle()
-                    .fill(Color(nsColor: .separatorColor))
-                    .frame(width: 1)
-            }
-            .contentShape(Rectangle())
-            .onHover { inside in
-                if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
-            }
-            .gesture(
-                DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                    .onChanged { drag in
-                        let start = rightSidebarDragStart ?? rightSidebarWidth
-                        rightSidebarDragStart = start
-                        rightSidebarLiveWidth = min(1100, max(240, (start - drag.translation.width).rounded()))
-                    }
-                    .onEnded { _ in
-                        rightSidebarDragStart = nil
-                        if let width = rightSidebarLiveWidth { rightSidebarWidth = width }
-                        rightSidebarLiveWidth = nil
-                    }
-            )
-    }
-
     private func documentUrl(in selection: Set<String>) -> String? {
-        guard selection.count == 1, let tag = selection.first,
-              !tag.hasPrefix("smart:"),
-              tag != Agenda.sidebarTag,
-              tag != Agenda.meetingNotesTag,
-              tag != NotesMap.sidebarTag
+        guard selection.count == 1, let tag = selection.first, !Self.isPseudoTag(tag)
         else { return nil }
         let url = Self.sidebarUrl(tag)
         guard url.hasPrefix("automerge:") else { return nil }
@@ -1872,6 +2057,7 @@ struct ContentView: View {
         if tag == Agenda.sidebarTag { return "Calendar" }
         if tag == Agenda.meetingNotesTag { return "Meeting Notes" }
         if tag == NotesMap.sidebarTag { return "Map" }
+        if tag == Self.recentsTag { return "Recents" }
         if tag.hasPrefix("smart:") {
             return model.smartNotebook(id: String(tag.dropFirst(6)))?.name ?? "Smart Notebook"
         }
@@ -1898,16 +2084,24 @@ struct ContentView: View {
                     AgendaScreen { open($0) }
                 } else if mapSelected {
                     NotesMapScreen { open($0) }
+                } else if recentsSelected {
+                    RecentsPane { open($0) }
                 } else if let url = selectedDocumentUrl {
                     detailContent(for: url)
                 } else {
                     Color.clear
                 }
             }
-            .frame(minWidth: 360, maxWidth: .infinity)
-
-            if rightSidebarVisible, let url = selectedDocumentUrl {
-                rightSidebarDivider
+        }
+        .frame(maxWidth: .infinity)
+        // A real inspector, so it collapses the way the sidebar does — AppKit
+        // holds the editor's place through it, which a plain pane beside it
+        // did not.
+        .inspector(isPresented: Binding(
+            get: { rightSidebarVisible && selectedDocumentUrl != nil },
+            set: { rightSidebarVisible = $0 }
+        )) {
+            if let url = selectedDocumentUrl {
                 RightSidebarView(
                     url: url,
                     node: model.node(for: url),
@@ -1915,7 +2109,9 @@ struct ContentView: View {
                     selectedEntry: $selectedHistoryEntry
                 )
                 .environment(model)
-                .frame(width: CGFloat(rightSidebarLiveWidth ?? rightSidebarWidth))
+                // No min: a floor here becomes part of the window's own
+                // minimum width, whether or not the inspector is showing.
+                .inspectorColumnWidth(ideal: rightSidebarWidth)
             }
         }
         .navigationTitle("")
@@ -2070,19 +2266,18 @@ struct ContentView: View {
                 historyVersion: selectedHistoryEntry,
                 rightSidebarVisible: $rightSidebarVisible
             )
-        } else if node == nil, isPatchwork {
-            // Known patchwork doc: open directly, no need to wait for the tree.
-            PatchworkDetail(
-                docUrl: url,
-                historyVersion: selectedHistoryEntry,
-                rightSidebarVisible: $rightSidebarVisible
-            )
-                .id(url)
-        } else if node == nil {
+        } else if node == nil, !isPatchwork {
             ResolvingDocumentView(url: url)
         } else if node?.kind == "lush:script" {
             ScriptEditorView(url: url)
                 .environment(model)
+                .id(url)
+        } else if node?.kind == "file" {
+            FileDetail(
+                docUrl: url,
+                historyVersion: selectedHistoryEntry,
+                rightSidebarVisible: $rightSidebarVisible
+            )
                 .id(url)
         } else {
             PatchworkDetail(
@@ -2127,8 +2322,7 @@ struct ContentView: View {
             return
         }
         let identity: String
-        if tag.hasPrefix("smart:") || tag == Agenda.sidebarTag || tag == Agenda.meetingNotesTag
-            || tag == NotesMap.sidebarTag {
+        if Self.isPseudoTag(tag) {
             identity = tag
         } else {
             identity = Self.sidebarUrl(tag)
@@ -2152,11 +2346,7 @@ struct ContentView: View {
         sidebarHistoryIndex = index
         let entry = sidebarHistory[index]
         let tag: String
-        if visibleSidebarRowTags.contains(entry.tag)
-            || entry.tag.hasPrefix("smart:")
-            || entry.tag == Agenda.sidebarTag
-            || entry.tag == Agenda.meetingNotesTag
-            || entry.tag == NotesMap.sidebarTag {
+        if visibleSidebarRowTags.contains(entry.tag) || Self.isPseudoTag(entry.tag) {
             tag = entry.tag
         } else if entry.identity.hasPrefix("automerge:") {
             tag = rowTag(for: entry.identity)
@@ -2189,9 +2379,53 @@ struct ContentView: View {
 }
 
 #if os(macOS)
-struct SidebarRow: Identifiable {
+final class SidebarRow: Identifiable {
     let id: String
     let node: FolderNode
+    let depth: Int
+
+    init(id: String, node: FolderNode, depth: Int) {
+        self.id = id
+        self.node = node
+        self.depth = depth
+    }
+}
+
+struct SidebarRowShape: Equatable {
+    let id: String
+    let depth: Int
+    let url: String
+    let name: String
+    let kind: String
+    let parentUrl: String?
+    let count: Int?
+}
+
+struct SidebarRowKey: Equatable {
+    let tag: String
+    let url: String
+    let name: String
+    let kind: String
+    let parentUrl: String?
+    let depth: Int
+    var renameText: String? = nil
+    var expanded = false
+    var isRoot = false
+    var count: Int? = nil
+    /// A row that isn't picked reads the same however the rest of the
+    /// selection moves, so only the picked rows carry it.
+    var selection: Set<String> = []
+}
+
+/// Rebuilt only when its key changes, so selecting a note leaves the rest of
+/// the outline's rows, menus and drop targets where they are.
+struct KeyedSidebarRow<Content: View>: View, Equatable {
+    let key: SidebarRowKey
+    @ViewBuilder let content: () -> Content
+
+    var body: some View { content() }
+
+    nonisolated static func == (a: Self, b: Self) -> Bool { a.key == b.key }
 }
 
 #endif
@@ -2577,6 +2811,8 @@ struct FolderScreen: View {
     @State private var smartEditor: SmartNotebookEdit?
     @State private var folderSettingsTarget: FolderNode?
     @State private var askRequest: NoteFinderRequest?
+    /// The rows a delete gesture picked, held until the reader confirms.
+    @State private var deleteRequest: [FolderNode] = []
     /// UndoManager is not observable, so nothing would notice the redo stack
     /// filling or emptying and the toolbar would keep whatever shape it had
     /// when something else last redrew it. Its own notifications are the nudge.
@@ -2587,9 +2823,10 @@ struct FolderScreen: View {
 
     private var nodes: [FolderNode] {
         if let folderUrl {
-            return model.node(for: folderUrl)?.children?.filter {
+            let children = model.node(for: folderUrl)?.children?.filter {
                 !($0.kind == "folder" && model.focus.hides($0.url))
             } ?? []
+            return model.orderedChildren(children, in: folderUrl)
         }
         return model.visibleFolderTree
     }
@@ -2604,31 +2841,34 @@ struct FolderScreen: View {
     private struct DisplayedNode: Identifiable {
         let node: FolderNode
         let depth: Int
-        var id: String { node.url }
+        let id: String
     }
 
     private var displayedNodes: [DisplayedNode] {
-        flattened(nodes, depth: 0)
+        flattened(nodes, depth: 0, path: "")
     }
 
-    private func flattened(_ nodes: [FolderNode], depth: Int) -> [DisplayedNode] {
-        nodes.flatMap { node in
-            var result = [DisplayedNode(node: node, depth: depth)]
+    private func flattened(_ nodes: [FolderNode], depth: Int, path: String) -> [DisplayedNode] {
+        nodes.enumerated().flatMap { offset, node in
+            let id = "\(path)\u{1}\(offset)\u{1}\(node.url)"
+            var result = [DisplayedNode(node: node, depth: depth, id: id)]
             if node.kind == "folder", expandedFolders.contains(node.url) {
-                result += flattened(node.children ?? [], depth: depth + 1)
+                result += flattened(node.children ?? [], depth: depth + 1, path: id)
             }
             return result
         }
     }
 
     private func route(for node: FolderNode) -> NavRoute {
-        node.kind == "folder"
+        return node.kind == "folder"
             ? .folder(node.url)
             : node.kind == "lush:script"
                 ? .script(node.url)
                 : node.isNote
                     ? .note(node.url)
-                    : .patchwork(node.url)
+                    : node.kind == "file"
+                        ? .file(node.url)
+                        : .patchwork(node.url)
     }
 
     /// Reordering flattens the tree to the level being shown; nesting is what
@@ -2657,6 +2897,44 @@ struct FolderScreen: View {
             model.moveChildren(in: folderUrl, displayed: displayed, from: from, to: to)
         } else {
             model.moveRootFolders(displayed: displayed, from: from, to: to)
+        }
+    }
+
+    private var deleteRequestTitle: String {
+        let action = folderUrl == nil ? "Remove" : "Delete"
+        if deleteRequest.count == 1, let node = deleteRequest.first {
+            return "\(action) \u{201C}\(node.displayName)\u{201D}?"
+        }
+        return "\(action) \(deleteRequest.count) items?"
+    }
+
+    /// The New Note button dropped between rows. Under a note it files after
+    /// that note in that note's folder; under a folder row it goes into that
+    /// folder, at the top, which is where the drop point reads; at the very
+    /// top of a folder it leads the folder. On the home screen's own top
+    /// there is no folder yet, so the first notebook takes it.
+    private func insertNewNote(at index: Int, among rows: [FolderNode]) {
+        let above = index > 0 ? rows[min(index, rows.count) - 1] : nil
+        Task {
+            contextTracker.start()
+            let snap = contextTracker.snapshot
+            let url: String?
+            if let above, above.kind == "folder" {
+                url = await model.createNote(inFolder: above.url, snap: snap)
+                if let url { model.placeChild(url, atTopOf: above.url) }
+            } else if let above, let parent = above.parentUrl ?? folderUrl {
+                url = await model.createNote(inFolder: parent, snap: snap)
+                if let url { model.placeChild(url, after: above.url, in: parent) }
+            } else if let folderUrl {
+                url = await model.createNote(inFolder: folderUrl, snap: snap)
+                if let url { model.placeChild(url, atTopOf: folderUrl) }
+            } else if let first = rows.first, first.kind == "folder" {
+                url = await model.createNote(inFolder: first.url, snap: snap)
+                if let url { model.placeChild(url, atTopOf: first.url) }
+            } else {
+                url = await model.createNote(snap: snap)
+            }
+            if let url { push(.note(url)) }
         }
     }
 
@@ -2723,6 +3001,12 @@ struct FolderScreen: View {
                                 .moveDisabled(node.kind == "folder" && folderUrl != nil)
                         }
                         .onMove(perform: moveNodes)
+                        .onDelete { indices in
+                            deleteRequest = indices.map { nodes[$0] }
+                        }
+                        .onInsert(of: newNoteDropTypes) { index, _ in
+                            insertNewNote(at: index, among: nodes)
+                        }
                     } header: {
                         if folderUrl == nil { Text("Notebooks") }
                     }
@@ -2759,6 +3043,9 @@ struct FolderScreen: View {
                             }
                             .padding(.leading, CGFloat(displayed.depth) * 20)
                             .contextMenu { nodeMenu(displayed.node) }
+                        }
+                        .onInsert(of: newNoteDropTypes) { index, _ in
+                            insertNewNote(at: index, among: displayedNodes.map(\.node))
                         }
                     } header: {
                         if folderUrl == nil { Text("Notebooks") }
@@ -2864,6 +3151,30 @@ struct FolderScreen: View {
             }
         }
         .navigationTitle(title)
+        .confirmationDialog(
+            deleteRequestTitle,
+            isPresented: Binding(
+                get: { !deleteRequest.isEmpty },
+                set: { if !$0 { deleteRequest = [] } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button(folderUrl == nil ? "Remove" : "Delete", role: .destructive) {
+                for node in deleteRequest {
+                    if folderUrl == nil {
+                        model.removeRootFolder(node.url)
+                    } else {
+                        model.removeEntry(parentUrl: folderUrl, url: node.url)
+                    }
+                }
+                deleteRequest = []
+            }
+            Button("Cancel", role: .cancel) { deleteRequest = [] }
+        } message: {
+            if folderUrl == nil {
+                Text("The notebook leaves the sidebar; its notes stay in the notebook.")
+            }
+        }
         .userActivity(
             LushHandoff.activityType,
             element: folderUrl.flatMap { LushHandoff.item(for: model.node(for: $0)) }
@@ -2964,7 +3275,10 @@ struct FolderScreen: View {
             DefaultToolbarItem(kind: .search, placement: .bottomBar)
             ToolbarSpacer(.flexible, placement: .bottomBar)
             ToolbarItem(placement: .bottomBar) {
+                // Draggable as well as tappable: dropped between rows, the
+                // new note lands where it was dropped.
                 newMenu
+                    .onDrag(newNoteDragProvider)
             }
         }
         // Scoped to the stack the toolbar reads: every editor window has an
@@ -3077,6 +3391,11 @@ struct FolderScreen: View {
                 renameTarget = node
             } label: {
                 Label("Rename", systemImage: "pencil")
+            }
+            Button {
+                push(.patchwork(node.url))
+            } label: {
+                Label("Open with Patchwork Editor", systemImage: "square.grid.2x2")
             }
             if node.parentUrl != nil {
                 Button {
@@ -3333,6 +3652,50 @@ private extension Color {
     }
 }
 
+#if os(iOS)
+/// The inspector rides the same rails as the format panel: a glass island over
+/// the editor rather than a sheet, so the text stays put behind it and the
+/// keyboard keeps its place.
+struct InspectorIsland: View {
+    let url: String
+    let node: FolderNode?
+    @Binding var tab: RightSidebarTab
+    @Binding var entry: DocHistoryEntry?
+    let close: () -> Void
+
+    @Environment(NotesModel.self) private var model
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Text("Inspector").uiFont(.headline)
+                Spacer()
+                Button(action: close) {
+                    Image(systemName: "xmark.circle.fill")
+                        .uiFont(.title3)
+                        .foregroundStyle(Color.secondary, Color(.systemFill))
+                        .frame(width: 44, height: 44)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close Inspector")
+            }
+            .padding(.leading, 18)
+            .padding(.trailing, 4)
+            .frame(height: 52)
+
+            Divider()
+            RightSidebarView(url: url, node: node, selectedTab: $tab, selectedEntry: $entry)
+                .environment(model)
+        }
+        .frame(maxWidth: 440)
+        .frame(height: 460)
+        .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .padding(12)
+    }
+}
+#endif
+
 struct RightSidebarView: View {
     let url: String
     let node: FolderNode?
@@ -3389,7 +3752,9 @@ struct RightSidebarView: View {
                 ContextToolsView(url: url)
             }
         }
+        #if os(macOS)
         .background(.regularMaterial)
+        #endif
         .task(id: url) {
             selectedEntry = nil
             await refreshHistory()
@@ -4107,7 +4472,6 @@ private extension Array {
     }
 }
 
-#if os(macOS)
 private struct HistoricalNoteSnapshotView: View {
     let noteUrl: String
     let entry: DocHistoryEntry
@@ -4184,7 +4548,31 @@ private struct HistorySnapshotTextView: NSViewRepresentable {
         }
     }
 }
-#endif
+#else
+private struct HistorySnapshotTextView: UIViewRepresentable {
+    let attributed: NSAttributedString
+
+    func makeCoordinator() -> ListMarkerLayoutDelegate {
+        ListMarkerLayoutDelegate()
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        let textView = UITextView(usingTextLayoutManager: true)
+        textView.textLayoutManager?.delegate = context.coordinator
+        textView.textLayoutManager?.renderingAttributesValidator = CodeHighlight.applyRenderingAttributes
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.backgroundColor = .clear
+        textView.textContainerInset = UIEdgeInsets(top: 16, left: 20, bottom: 16, right: 20)
+        return textView
+    }
+
+    func updateUIView(_ textView: UITextView, context: Context) {
+        if textView.attributedText != attributed {
+            textView.attributedText = attributed
+        }
+    }
+}
 #endif
 
 /// One burst of activity: consecutive changes no more than 60 s apart,
@@ -4310,9 +4698,22 @@ struct NoteDetail: View {
     @State private var showingInspector = false
     @State private var inspectorTab: RightSidebarTab = .info
     @State private var inspectorHistoryEntry: DocHistoryEntry?
+    /// UndoManager isn't observable, so the toolbar's enablement is mirrored
+    /// here and refreshed from the manager's own notifications.
+    @State private var canUndo = false
+    @State private var canRedo = false
     #endif
 
     private var currentNode: FolderNode? { model.node(for: noteUrl) }
+
+    private func refreshUndoState() {
+        #if os(iOS)
+        let undo = editor.undoManager?.canUndo == true || model.undoManager.canUndo
+        let redo = editor.undoManager?.canRedo == true || model.undoManager.canRedo
+        if canUndo != undo { canUndo = undo }
+        if canRedo != redo { canRedo = redo }
+        #endif
+    }
 
     @ViewBuilder
     private var minimapOverlay: some View {
@@ -4489,26 +4890,29 @@ struct NoteDetail: View {
                 } else {
                     model.undoManager.undo()
                 }
+                refreshUndoState()
             } label: {
                 Label("Undo", systemImage: "arrow.uturn.backward")
             }
-            .disabled(editor.undoManager?.canUndo != true && !model.undoManager.canUndo)
+            .disabled(!canUndo)
             Button {
                 if editor.undoManager?.canRedo == true {
                     editor.redo()
                 } else {
                     model.undoManager.redo()
                 }
+                refreshUndoState()
             } label: {
                 Label("Redo", systemImage: "arrow.uturn.forward")
             }
-            .disabled(editor.undoManager?.canRedo != true && !model.undoManager.canRedo)
+            .disabled(!canRedo)
         }
         ToolbarItem(placement: .primaryAction) {
             Button {
-                showingInspector = true
+                showingInspector.toggle()
             } label: {
                 Label("Info", systemImage: "info.circle")
+                    .foregroundStyle(showingInspector ? Color.accentColor : Color.primary)
             }
         }
         #endif
@@ -4680,8 +5084,13 @@ struct NoteDetail: View {
                     .toolbarScrollFade()
             }
             #else
-            RichTextEditor(noteUrl: noteUrl, model: model, controller: editor, contextTracker: contextTracker)
-                .toolbarScrollFade()
+            if let entry = inspectorHistoryEntry {
+                HistoricalNoteSnapshotView(noteUrl: noteUrl, entry: entry)
+                    .environment(model)
+            } else {
+                RichTextEditor(noteUrl: noteUrl, model: model, controller: editor, contextTracker: contextTracker)
+                    .toolbarScrollFade()
+            }
             #endif
         }
         .focusedSceneValue(\.editorController, editor)
@@ -4796,23 +5205,32 @@ struct NoteDetail: View {
         )) {
             CameraPicker(onCapture: handleCapturedImage)
         }
-        .sheet(isPresented: $showingInspector) {
-            RightSidebarView(
-                url: noteUrl,
-                node: currentNode,
-                selectedTab: $inspectorTab,
-                selectedEntry: $inspectorHistoryEntry
-            )
-            .environment(model)
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-            .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-            .interactiveDismissDisabled(model.pads.drawing)
-        }
         .overlay(alignment: .bottom) { formatIsland }
+        .overlay(alignment: .bottom) {
+            if showingInspector {
+                InspectorIsland(
+                    url: noteUrl,
+                    node: currentNode,
+                    tab: $inspectorTab,
+                    entry: $inspectorHistoryEntry,
+                    close: { showingInspector = false }
+                )
+                .environment(model)
+            }
+        }
         .onChange(of: editor.formatVisible) { _, visible in
             if visible { showingInspector = false }
         }
+        .onChange(of: showingInspector) { _, visible in
+            if visible {
+                editor.formatVisible = false
+            } else {
+                // Closing the inspector leaves the scrub behind: the note goes
+                // back to live rather than staying frozen at a version.
+                inspectorHistoryEntry = nil
+            }
+        }
+        .onChange(of: noteUrl) { inspectorHistoryEntry = nil }
         #else
         noteEditorBase
         #endif
@@ -4821,6 +5239,7 @@ struct NoteDetail: View {
     private var noteEditorBase: some View {
         editorStack
         .toolbar { noteToolbar }
+        .modifier(UndoStateTracking(refresh: refreshUndoState))
         .task(id: noteUrl) { joinPresence() }
         .onChange(of: model.sharingPresence) { _, enabled in
             if enabled {
@@ -4836,6 +5255,10 @@ struct NoteDetail: View {
         )) { sheet in
             EditorSheetView(sheet: sheet, controller: editor)
         }
+        .mediaPreview(Binding(
+            get: { editor.previewFile },
+            set: { editor.previewFile = $0 }
+        ))
         .alert("Rename", isPresented: $showingRename) {
             TextField("Name", text: $renameText)
             Button("Save") {
@@ -4850,6 +5273,35 @@ struct NoteDetail: View {
         .sheet(item: $moveTarget) { target in
             MoveSheet(urls: target.urls).environment(model)
         }
+    }
+}
+
+/// An UndoManager publishes no observable state, so a view that draws its
+/// buttons has to listen for the manager's own notifications instead. Not
+/// `NSUndoManagerCheckpoint`: asking a manager what it can do posts one, so an
+/// observer that answers by asking never stops.
+private struct UndoStateTracking: ViewModifier {
+    let refresh: () -> Void
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        content
+            .onAppear(perform: refresh)
+            .onReceive(NotificationCenter.default.publisher(for: .NSUndoManagerDidUndoChange)) { _ in
+                refresh()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .NSUndoManagerDidRedoChange)) { _ in
+                refresh()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .NSUndoManagerDidOpenUndoGroup)) { _ in
+                refresh()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .NSUndoManagerDidCloseUndoGroup)) { _ in
+                refresh()
+            }
+        #else
+        content
+        #endif
     }
 }
 
@@ -5114,6 +5566,14 @@ private struct FindBar: View {
                 .textFieldStyle(.plain)
                 .focused($focused)
                 .onSubmit { controller.findNext() }
+                .onKeyPress(keys: [.return]) { press in
+                    if press.modifiers.contains(.shift) {
+                        controller.findPrevious()
+                    } else {
+                        controller.findNext()
+                    }
+                    return .handled
+                }
                 .onChange(of: controller.findQuery) { controller.findQueryChanged() }
             if !controller.findQuery.isEmpty {
                 Text(controller.findMatchCount == 0 ? "0" : "\(controller.findIndex)/\(controller.findMatchCount)")
@@ -5227,6 +5687,7 @@ private struct DragPreviewView: View {
 
 enum SidebarSection: String, CaseIterable, Hashable {
     case calendar
+    case recents
     case pinned
     case smart
     case notebooks
@@ -5236,16 +5697,23 @@ enum SidebarSection: String, CaseIterable, Hashable {
     var title: String {
         switch self {
         case .calendar: "Calendar"
+        case .recents: "Recents"
         case .pinned: "Pinned"
         case .smart: "Smart Notebooks"
         case .notebooks: "Notebooks"
         }
     }
 
+    /// A section the saved order predates takes the place it has in `allCases`
+    /// rather than falling to the bottom of the sidebar.
     static func load() -> [SidebarSection] {
         let saved = (UserDefaults.standard.stringArray(forKey: orderKey) ?? [])
             .compactMap(SidebarSection.init(rawValue:))
-        return saved + allCases.filter { !saved.contains($0) }
+        var order = saved
+        for (index, section) in allCases.enumerated() where !saved.contains(section) {
+            order.insert(section, at: min(index, order.count))
+        }
+        return order
     }
 
     static func save(_ order: [SidebarSection]) {
@@ -6094,6 +6562,7 @@ struct PatchworkDetail: View {
                         } label: {
                             Image(systemName: "chevron.down")
                         }
+                        .menuIndicator(.hidden)
                         .disabled(tools.isEmpty)
                     }
                 }
@@ -6113,7 +6582,7 @@ struct PatchworkDetail: View {
                 PresenceFacesView(presence: model.presence)
             }
             ToolbarSpacer(.fixed)
-            ToolbarItem(id: "inspector") {
+            ToolbarItem {
                 Button {
                     rightSidebarVisible?.wrappedValue.toggle()
                 } label: {
@@ -6124,9 +6593,10 @@ struct PatchworkDetail: View {
             #else
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    showingInspector = true
+                    showingInspector.toggle()
                 } label: {
                     Label("Info", systemImage: "info.circle")
+                        .foregroundStyle(showingInspector ? Color.accentColor : Color.primary)
                 }
             }
             #endif
@@ -6139,18 +6609,17 @@ struct PatchworkDetail: View {
             )
         }
         #if os(iOS)
-        .sheet(isPresented: $showingInspector) {
-            RightSidebarView(
-                url: docUrl,
-                node: model.node(for: docUrl),
-                selectedTab: $inspectorTab,
-                selectedEntry: $inspectorHistoryEntry
-            )
-            .environment(model)
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-            .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-            .interactiveDismissDisabled(model.pads.drawing)
+        .overlay(alignment: .bottom) {
+            if showingInspector {
+                InspectorIsland(
+                    url: docUrl,
+                    node: model.node(for: docUrl),
+                    tab: $inspectorTab,
+                    entry: $inspectorHistoryEntry,
+                    close: { showingInspector = false }
+                )
+                .environment(model)
+            }
         }
         #endif
     }

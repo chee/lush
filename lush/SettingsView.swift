@@ -228,10 +228,29 @@ struct SyncSettingsPane: View {
     @State private var showingClearConfirm = false
     @State private var compacting = false
     @State private var compactionResult: String?
+    @State private var serverDraft = NotesModel.shared.syncServerUrl ?? ""
+    @State private var showingResident = false
+    @State private var resident: ResidentDocs?
+    @State private var loadingResident = false
+    @State private var serverChanged = false
     var body: some View {
         Form {
             Section("Sync") {
-                LabeledContent("Server", value: "subduction.sync.inkandswitch.com")
+                TextField(
+                    "Server",
+                    text: $serverDraft,
+                    prompt: Text("wss://subduction.sync.inkandswitch.com")
+                )
+                .autocorrectionDisabled()
+                .onChange(of: serverDraft) {
+                    model.setSyncServerUrl(serverDraft)
+                    serverChanged = true
+                }
+                if serverChanged {
+                    Text("Takes effect on next launch.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 LabeledContent("Status") {
                     HStack(spacing: 6) {
                         Circle()
@@ -313,10 +332,10 @@ struct SyncSettingsPane: View {
             } header: {
                 Text("Peers (iroh)")
             } footer: {
-                Text("Off until you turn it on — binding the endpoint reaches for a relay, and a slow one would hold up launch. Once it's on, share this device's friend code and add a friend's; the rust subduction cores then sync directly via iroh. The code is two public keys — where to dial, and who should answer.")
+                Text("add friends to sync with peer to peer")
             }
             Section {
-                Button("Force Resync") {
+                Button("Force resync from server") {
                     model.forceSync()
                 }
                 Button(compacting ? "Reclaiming…" : "Reclaim Absorbed Records") {
@@ -338,20 +357,47 @@ struct SyncSettingsPane: View {
                     isPresented: $showingClearConfirm,
                     titleVisibility: .visible
                 ) {
-                    Button("Clear, Keep Identity") {
+                    Button("Clear, keeping iroh identity") {
                         model.clearStorage(keepingIdentity: true)
                     }
-                    Button("Clear Everything", role: .destructive) {
+                    Button("Clear everything", role: .destructive) {
                         model.clearStorage()
                     }
                     Button("Cancel", role: .cancel) {}
                 } message: {
-                    Text("The app will quit and re-sync everything from the server on next launch. Clearing everything also erases this device's keys and peers — your friend code changes, and anyone holding the old one can't reach you.")
+                    Text("quit and re-sync everything from the server on next launch.")
                 }
             } header: {
                 Text("Diagnostics")
             } footer: {
                 Text("Reclaim Absorbed Records drops loose commits and old fragments that a bigger fragment already covers — this also happens automatically on save and open. Force Resync re-fetches all notebooks from the server. Clear Local Storage deletes all cached data and quits — the app will re-sync from scratch on next launch. Keeping your identity spares the two keys and the peer list, so your friend codes still works. You'll still be logged out tho")
+            }
+            Section {
+                DisclosureGroup("Resident Documents", isExpanded: $showingResident) {
+                    if let resident {
+                        LabeledContent(
+                            "Total",
+                            value: "\(resident.count) documents · \(resident.pinnedCount) pinned"
+                        )
+                        ForEach(resident.docs, id: \.url) { doc in
+                            DocumentLabel(
+                                title: doc.title.isEmpty ? shortUrl(doc.url) : doc.title,
+                                url: residentDetail(doc),
+                                symbol: doc.pinned > 0 ? "pin.fill" : "doc"
+                            )
+                        }
+                    } else {
+                        Text(loadingResident ? "reading…" : "nothing resident")
+                            .foregroundStyle(.secondary)
+                    }
+                    Button("Refresh") { loadResident() }
+                        .disabled(loadingResident)
+                }
+                .onChange(of: showingResident) {
+                    if showingResident, resident == nil { loadResident() }
+                }
+            } footer: {
+                Text("what the core is holding in memory right now, pinned first. a pinned document is exempt from idle eviction.")
             }
             if !model.syncLog.isEmpty {
                 Section("Sync Log") {
@@ -392,6 +438,34 @@ struct SyncSettingsPane: View {
             peerError = error.localizedDescription
         }
         model.refreshPeers()
+    }
+
+    private func loadResident() {
+        guard let core = model.core else { return }
+        loadingResident = true
+        Task {
+            resident = await core.residentDocs()
+            loadingResident = false
+        }
+    }
+
+    private func residentDetail(_ doc: ResidentDoc) -> String {
+        var parts = [shortUrl(doc.url)]
+        if doc.pinned > 0 {
+            parts.append("pinned ×\(doc.pinned)")
+        }
+        parts.append(doc.idleSeconds.map { "idle \(idle($0))" } ?? "never touched")
+        return parts.joined(separator: " · ")
+    }
+
+    private func idle(_ seconds: UInt64) -> String {
+        if seconds < 60 { return "\(seconds)s" }
+        if seconds < 3600 { return "\(seconds / 60)m" }
+        return "\(seconds / 3600)h\((seconds % 3600) / 60)m"
+    }
+
+    private func shortUrl(_ url: String) -> String {
+        String(url.suffix(12))
     }
 
     private func shortNodeId(_ nodeId: String) -> String {
@@ -546,8 +620,9 @@ struct PageSettingsPane: View {
 
 struct SystemSettingsPane: View {
     var body: some View {
-        SettingsSubtabs(["Permissions", "Import", "Calendar"]) { section in
+        SettingsSubtabs(["Permissions", "Focus", "Import", "Calendar"]) { section in
             switch section {
+            case "Focus": FocusSettingsPane()
             case "Import": ImportSettingsPane()
             case "Calendar": CalendarSettingsPane()
             default: PermissionsSettingsPane()
@@ -1122,80 +1197,5 @@ struct PackagesSettingsPane: View {
                 model.setPackageLists(moduleUrls + [url])
             }
         }
-    }
-}
-
-struct FocusSettingsSections: View {
-    @Environment(NotesModel.self) private var model
-
-    private var focus: FocusModes { model.focus }
-
-    var body: some View {
-        Group {
-            Section {
-                if let state = focus.state {
-                    if state.shownFolderUrls.isEmpty {
-                        LabeledContent("Folders", value: "All")
-                    } else {
-                        LabeledContent("Folders") {
-                            VStack(alignment: .trailing, spacing: 2) {
-                                ForEach(state.shownFolderUrls, id: \.self) { url in
-                                    Text(model.node(for: url)?.displayName ?? "Folder")
-                                }
-                            }
-                        }
-                    }
-                    LabeledContent("Inbox", value: name(state.inboxUrl) ?? "Default")
-                    LabeledContent("Quick Note", value: name(state.quickNoteUrl) ?? "Default")
-                } else {
-                    Text("No Focus is filtering Lush.")
-                        .foregroundStyle(.secondary)
-                }
-                Button("Open Focus Settings") { openFocusSettings() }
-            } header: {
-                Text("Current Focus")
-            } footer: {
-                Text("Set this up under \(Self.focusSettingsPath) › Focus Filters › Lush: pick the folders to show and, if you want, a different inbox and Quick Note. It applies while that Focus is on and stops when it ends. Anything left unset keeps the normal setting, and hidden folders stay searchable.")
-            }
-            Section {
-                switch focus.focusStatusAuthorization {
-                case .authorized:
-                    Label("Lush follows Focus changes as they happen.", systemImage: "checkmark.circle")
-                case .denied, .restricted:
-                    Text("Focus access is off, so a Focus that starts or ends while Lush is in the background is picked up next time Lush comes to the front.")
-                        .foregroundStyle(.secondary)
-                default:
-                    Button("Allow Focus Access") {
-                        Task { await focus.requestFocusStatusAuthorization() }
-                    }
-                }
-            } header: {
-                Text("Focus Access")
-            }
-        }
-    }
-
-    private static var focusSettingsPath: String {
-        #if os(macOS)
-        "System Settings › Focus › a Focus"
-        #else
-        "Settings › Focus › a Focus"
-        #endif
-    }
-
-    private func openFocusSettings() {
-        #if os(macOS)
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.Focus-Settings.extension")
-        else { return }
-        NSWorkspace.shared.open(url)
-        #else
-        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
-        UIApplication.shared.open(url)
-        #endif
-    }
-
-    private func name(_ url: String?) -> String? {
-        guard let url else { return nil }
-        return model.node(for: url)?.displayName ?? "Untitled"
     }
 }

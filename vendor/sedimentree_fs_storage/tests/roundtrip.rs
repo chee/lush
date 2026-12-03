@@ -1133,3 +1133,235 @@ async fn truncated_blob_is_repaired_on_resave() -> testresult::TestResult {
 
     Ok(())
 }
+
+fn temp_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "tmp") {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// A save whose CAS check skips (the pair already exists intact) must not
+/// leave staging temps behind, and neither may the committed write itself.
+#[tokio::test]
+async fn stage_then_skip_leaves_no_temp_files() -> testresult::TestResult {
+    let dir = tempfile::tempdir()?;
+    let storage = FsStorage::new(dir.path().to_path_buf())?;
+    let signer = test_signer();
+    let id = make_sedimentree_id(0x5C);
+
+    let head = CommitId::new([0x5C; 32]);
+    for _ in 0..2 {
+        let verified: VerifiedMeta<LooseCommit> = VerifiedMeta::seal::<Sendable, _>(
+            &signer,
+            (id, head, BTreeSet::new()),
+            VerifiedBlobMeta::new(Blob::new(vec![9, 9, 9])),
+        )
+        .await;
+        Storage::<Sendable>::save_loose_commit(&storage, id, verified).await?;
+    }
+
+    assert_eq!(
+        temp_files(dir.path()),
+        Vec::<std::path::PathBuf>::new(),
+        "staging temps survived a save/skip cycle"
+    );
+    assert_eq!(
+        Storage::<Sendable>::load_loose_commits(&storage, id)
+            .await?
+            .len(),
+        1
+    );
+    Ok(())
+}
+
+/// The startup sweep removes stale staging temps but never touches committed
+/// pairs or temps young enough to belong to a write in flight.
+#[tokio::test]
+async fn sweep_removes_stale_temps_and_spares_committed_pairs() -> testresult::TestResult {
+    let dir = tempfile::tempdir()?;
+    let storage = FsStorage::new(dir.path().to_path_buf())?;
+    let signer = test_signer();
+    let id = make_sedimentree_id(0x5D);
+
+    let head = CommitId::new([0x5D; 32]);
+    let verified: VerifiedMeta<LooseCommit> = VerifiedMeta::seal::<Sendable, _>(
+        &signer,
+        (id, head, BTreeSet::new()),
+        VerifiedBlobMeta::new(Blob::new(vec![7, 7])),
+    )
+    .await;
+    Storage::<Sendable>::save_loose_commit(&storage, id, verified).await?;
+
+    let commit_dir = tree_path(dir.path(), id).join("commits");
+    let inner = std::fs::read_dir(&commit_dir)?
+        .flatten()
+        .find(|entry| entry.path().is_dir())
+        .expect("commit dir")
+        .path();
+    let stale_blob = inner.join("deadbeef.1234.blob.tmp");
+    let stale_meta = inner.join("deadbeef.1234.meta.tmp");
+    let fresh = inner.join("cafe.5678.blob.tmp");
+    for path in [&stale_blob, &stale_meta, &fresh] {
+        std::fs::write(path, b"junk")?;
+    }
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 60 * 60);
+    for path in [&stale_blob, &stale_meta] {
+        let file = std::fs::OpenOptions::new().append(true).open(path)?;
+        file.set_times(std::fs::FileTimes::new().set_modified(long_ago))?;
+    }
+
+    let removed = sedimentree_fs_storage::sweep_stale_temp_files(&dir.path().join("trees"));
+    assert_eq!(removed, 2, "exactly the two stale temps go");
+    assert!(!stale_blob.exists() && !stale_meta.exists());
+    assert!(fresh.exists(), "a young temp may belong to a live write");
+    assert_eq!(
+        Storage::<Sendable>::load_loose_commits(&storage, id)
+            .await?
+            .len(),
+        1,
+        "the committed pair must survive the sweep"
+    );
+    Ok(())
+}
+
+/// A commit directory holding staging litter from a crashed writer — too
+/// young for the age-based sweep — still deletes cleanly, directory and all.
+#[tokio::test]
+async fn delete_loose_commit_clears_staging_litter() -> testresult::TestResult {
+    let dir = tempfile::tempdir()?;
+    let storage = FsStorage::new(dir.path().to_path_buf())?;
+    let signer = test_signer();
+    let id = make_sedimentree_id(0x6C);
+
+    let head = CommitId::new([0x6C; 32]);
+    let verified: VerifiedMeta<LooseCommit> = VerifiedMeta::seal::<Sendable, _>(
+        &signer,
+        (id, head, BTreeSet::new()),
+        VerifiedBlobMeta::new(Blob::new(vec![9, 9, 9])),
+    )
+    .await;
+    Storage::<Sendable>::save_loose_commit(&storage, id, verified).await?;
+
+    let commits_dir = tree_path(dir.path(), id).join("commits");
+    let id_dir = std::fs::read_dir(&commits_dir)?
+        .flatten()
+        .find(|entry| entry.path().is_dir())
+        .expect("commit dir")
+        .path();
+    for name in ["beef.0.blob.tmp", "beef.0.meta.tmp", "f00d.7.blob.tmp"] {
+        std::fs::write(id_dir.join(name), b"litter")?;
+    }
+
+    Storage::<Sendable>::delete_loose_commit(&storage, id, head).await?;
+
+    assert!(!id_dir.exists(), "the commit dir must be gone, litter and all");
+    assert!(
+        Storage::<Sendable>::load_loose_commits(&storage, id)
+            .await?
+            .is_empty()
+    );
+    Ok(())
+}
+
+/// Deleting a commit while writers stage into the same directory must not
+/// leave the directory behind: `remove_dir_all`'s final `rmdir` sees the
+/// staged `.tmp` files and reports `ENOTEMPTY`, which the retry absorbs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_loose_commit_survives_concurrent_saves() -> testresult::TestResult {
+    let dir = tempfile::tempdir()?;
+    let storage = FsStorage::new(dir.path().to_path_buf())?;
+    let signer = test_signer();
+    let id = make_sedimentree_id(0x6D);
+    let head = CommitId::new([0x6D; 32]);
+
+    let seal = async || -> VerifiedMeta<LooseCommit> {
+        VerifiedMeta::seal::<Sendable, _>(
+            &signer,
+            (id, head, BTreeSet::new()),
+            VerifiedBlobMeta::new(Blob::new(vec![3; 128])),
+        )
+        .await
+    };
+
+    for _ in 0..24 {
+        let verified = seal().await;
+        Storage::<Sendable>::save_loose_commit(&storage, id, verified).await?;
+        let writer = {
+            let storage = storage.clone();
+            let verified = seal().await;
+            tokio::spawn(async move {
+                let _ = Storage::<Sendable>::save_loose_commit(&storage, id, verified).await;
+            })
+        };
+        Storage::<Sendable>::delete_loose_commit(&storage, id, head).await?;
+        writer.await?;
+        Storage::<Sendable>::delete_loose_commit(&storage, id, head).await?;
+    }
+    Ok(())
+}
+
+/// Staging names carry the writing process's pid, so leftovers from several
+/// processes coexist in one commit dir. The sweep clears all of them, plus
+/// bare-counter names staged before the pid tag existed.
+#[tokio::test]
+async fn sweep_clears_leftovers_from_every_writer() -> testresult::TestResult {
+    let dir = tempfile::tempdir()?;
+    let storage = FsStorage::new(dir.path().to_path_buf())?;
+    let signer = test_signer();
+    let id = make_sedimentree_id(0x7E);
+
+    let head = CommitId::new([0x7E; 32]);
+    let verified: VerifiedMeta<LooseCommit> = VerifiedMeta::seal::<Sendable, _>(
+        &signer,
+        (id, head, BTreeSet::new()),
+        VerifiedBlobMeta::new(Blob::new(vec![4, 4])),
+    )
+    .await;
+    Storage::<Sendable>::save_loose_commit(&storage, id, verified).await?;
+
+    let id_dir = std::fs::read_dir(tree_path(dir.path(), id).join("commits"))?
+        .flatten()
+        .find(|entry| entry.path().is_dir())
+        .expect("commit dir")
+        .path();
+    let leftovers: Vec<_> = [
+        "deadbeef.0.blob.tmp",
+        "deadbeef.111-0.blob.tmp",
+        "deadbeef.222-0.blob.tmp",
+        "deadbeef.222-1.meta.tmp",
+    ]
+    .iter()
+    .map(|name| id_dir.join(name))
+    .collect();
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 60 * 60);
+    for path in &leftovers {
+        std::fs::write(path, b"junk")?;
+        let file = std::fs::OpenOptions::new().append(true).open(path)?;
+        file.set_times(std::fs::FileTimes::new().set_modified(long_ago))?;
+    }
+
+    let removed = sedimentree_fs_storage::sweep_stale_temp_files(&dir.path().join("trees"));
+    assert_eq!(removed, leftovers.len() as u64, "every writer's litter goes");
+    assert!(leftovers.iter().all(|path| !path.exists()));
+    assert_eq!(
+        Storage::<Sendable>::load_loose_commits(&storage, id)
+            .await?
+            .len(),
+        1,
+        "the committed pair must survive the sweep"
+    );
+    Ok(())
+}
