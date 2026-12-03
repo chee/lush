@@ -3601,6 +3601,8 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "swampland"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c7a24480101a881616e8a94717de13b7aed6f934c1b0d915e086dd6163ea21c"
 dependencies = [
  "async-tungstenite",
  "future_form",

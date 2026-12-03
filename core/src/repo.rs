@@ -4474,10 +4474,6 @@ mod tests {
         assert_eq!(third.commits.len() + third.fragments.len(), 1);
     }
 
-    fn get_level_zero_count(doc: &Automerge) -> usize {
-        doc.fragments(0..=0).len()
-    }
-
     #[tokio::test]
     async fn persisted_batches_advance_tracked_docs_and_durable_ids() {
         let (_dir, repo) = test_repo().await;
