@@ -21,21 +21,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # server-rs builds against swampland as a sibling checkout — the same
-      # ../../swampland its manifest names on a dev machine. The repo is
-      # private, so a SWAMPLAND_TOKEN secret (any token that can read it)
-      # does the fetch; without one this falls back to the job's own token,
-      # which is enough from the day the repo goes public, and until then a
-      # failure here names the problem instead of cargo's "failed to read
-      # Cargo.toml".
-      - name: Fetch swampland (sibling path dependency)
-        if: matrix.crate == 'server-rs'
-        env:
-          TOKEN: ${{ secrets.SWAMPLAND_TOKEN || github.token }}
-        run: |
-          rm -rf ../swampland
-          git clone --depth 1 "https://x-access-token:${TOKEN}@github.com/chee/swampland" ../swampland
-
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
@@ -80,15 +65,6 @@ jobs:
       SIMULATOR_ONLY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && '0' || '1' }}
     steps:
       - uses: actions/checkout@v4
-
-      # Sibling checkout for server-rs's swampland path dependency — see the
-      # note on the rust job.
-      - name: Fetch swampland (sibling path dependency)
-        env:
-          TOKEN: ${{ secrets.SWAMPLAND_TOKEN || github.token }}
-        run: |
-          rm -rf ../swampland
-          git clone --depth 1 "https://x-access-token:${TOKEN}@github.com/chee/swampland" ../swampland
 
       - name: Select latest Xcode
         run: sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)/Contents/Developer"
